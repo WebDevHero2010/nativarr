@@ -15,7 +15,7 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, config, converter, db, plex, profiles, renamer, scanner
+from . import __version__, config, converter, db, plex, posters, profiles, renamer, scanner
 
 logging.basicConfig(level=os.environ.get("DIRECTARR_LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -145,6 +145,14 @@ def file_detail(fid: int):
     r["probe"] = db.loads(r["probe"])
     r["analysis"] = db.loads(r["analysis"])
     return r
+
+
+@app.get("/api/poster/{fid}")
+def poster(fid: int):
+    data = posters.get(fid)
+    if not data:
+        return Response(status_code=404, headers={"Cache-Control": "max-age=600"})
+    return Response(data, media_type="image/jpeg", headers={"Cache-Control": "max-age=3600"})
 
 
 @app.post("/api/scan")

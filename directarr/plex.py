@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from typing import Any
 
@@ -86,12 +87,18 @@ def _guids(item: dict) -> dict[str, str]:
 
 
 _cache: dict[str, Any] = {"at": 0.0, "map": {}}
+_cache_lock = threading.Lock()
 
 
 def metadata_by_path(max_age: int = 600) -> dict[str, dict[str, Any]]:
     """Map local file path -> what Plex matched it to. Cached for a few minutes."""
-    if time.time() - _cache["at"] < max_age and _cache["map"]:
-        return _cache["map"]
+    with _cache_lock:  # many poster requests arrive at once; build the map only once
+        if time.time() - _cache["at"] < max_age and _cache["map"]:
+            return _cache["map"]
+        return _build_metadata()
+
+
+def _build_metadata() -> dict[str, dict[str, Any]]:
     s = config.load()
     result: dict[str, dict[str, Any]] = {}
     for sec in sections(s):
@@ -99,7 +106,7 @@ def metadata_by_path(max_age: int = 600) -> dict[str, dict[str, Any]]:
             items = _get(f"/library/sections/{sec['key']}/all", s, type=1, includeGuids=1).get("Metadata", [])
             for m in items:
                 meta = {"kind": "movie", "title": m.get("title"), "year": m.get("year"), "ids": _guids(m),
-                        "edition": m.get("editionTitle"), "section": sec["key"]}
+                        "edition": m.get("editionTitle"), "section": sec["key"], "thumb": m.get("thumb")}
                 for media in m.get("Media", []):
                     for part in media.get("Part", []):
                         if part.get("file"):
@@ -112,7 +119,8 @@ def metadata_by_path(max_age: int = 600) -> dict[str, dict[str, Any]]:
                 show = shows.get(e.get("grandparentRatingKey"), {})
                 meta = {"kind": "episode", "show": e.get("grandparentTitle"), "year": show.get("year"),
                         "ids": _guids(show), "season": e.get("parentIndex"), "episode": e.get("index"),
-                        "episode_title": e.get("title"), "section": sec["key"]}
+                        "episode_title": e.get("title"), "section": sec["key"],
+                        "thumb": show.get("thumb") or e.get("grandparentThumb")}
                 for media in e.get("Media", []):
                     for part in media.get("Part", []):
                         if not part.get("file"):
@@ -130,6 +138,20 @@ def metadata_by_path(max_age: int = 600) -> dict[str, dict[str, Any]]:
                             result[local] = meta
     _cache.update(at=time.time(), map=result)
     return result
+
+
+def fetch_image(path: str) -> bytes:
+    """Download an image (such as a poster) from Plex."""
+    c, _ = _client()
+    try:
+        r = c.get(path)
+    except httpx.HTTPError as e:
+        raise PlexError(f"Can't reach Plex: {e}") from e
+    finally:
+        c.close()
+    if r.status_code >= 400:
+        raise PlexError(f"Plex returned {r.status_code}")
+    return r.content
 
 
 def clear_cache() -> None:

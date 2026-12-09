@@ -23,6 +23,10 @@ def _container(name: str) -> str:
     return CONTAINER_NAMES.get(name, name.split(",")[0])
 
 
+def _size(n: float) -> str:
+    return f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{n / 1e6:.0f} MB"
+
+
 def _issue(severity: str, category: str, message: str, fix: str = "") -> dict[str, str]:
     return {"severity": severity, "category": category, "message": message, "fix": fix}
 
@@ -118,7 +122,7 @@ def analyze(info: dict[str, Any], profile: dict[str, Any], settings: Any = None)
 
     savings = estimate_savings(info, settings)
     if savings["candidate"]:
-        issues.append(_issue(INFO, "space", f"Could save about {savings['bytes'] / 1e9:.1f} GB as HEVC",
+        issues.append(_issue(INFO, "space", f"Could save about {_size(savings['bytes'])} as HEVC",
                              "Add to the convert queue"))
 
     issues.sort(key=lambda i: SEVERITY_RANK[i["severity"]])

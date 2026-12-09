@@ -187,14 +187,18 @@ async function loadFiles() {
     const top = f.issues.filter((i) => i.category !== "space").slice(0, 2).map((i) => esc(i.message)).join(" · ");
     return `<tr>
       <td><input type="checkbox" class="sel" value="${f.id}" ${selected.has(f.id) ? "checked" : ""} ${f.savings ? "" : "disabled"}></td>
+      <td class="poster-col"><a href="#" data-id="${f.id}" class="poster" tabindex="-1">${posterImg(f.id)}</a></td>
       <td class="name"><a href="#" data-id="${f.id}"><div class="f">${esc(f.name)}</div></a><div class="d">${esc(f.folder)}</div>${top ? `<div class="issues-mini">${top}</div>` : ""}${f.error ? `<div class="issues-mini">${esc(f.error)}</div>` : ""}</td>
       <td>${esc(f.video)}</td><td>${esc(f.audio)}</td>
       <td class="num">${gb(f.size)}</td><td class="num">${f.savings ? gb(f.savings) : "—"}</td>
       <td><span class="pill ${f.status}">${STATUS_LABEL[f.status] || f.status}</span></td></tr>`;
-  }).join("") || `<tr><td colspan="7" class="muted">No files match.</td></tr>`;
+  }).join("") || `<tr><td colspan="8" class="muted">No files match.</td></tr>`;
   $$("#file-table .sel").forEach((c) => c.addEventListener("change", () => { c.checked ? selected.add(+c.value) : selected.delete(+c.value); updateSel(); }));
   $$("#file-table a[data-id]").forEach((a) => a.addEventListener("click", (e) => { e.preventDefault(); showDetail(a.dataset.id); }));
   $("#sel-all").checked = false; updateSel();
+}
+function posterImg(id) {
+  return `<img src="/api/poster/${id}" alt="" loading="lazy" decoding="async" onerror="this.remove()">`;
 }
 function updateSel() { $("#queue-selected").disabled = !selected.size; $("#queue-selected").textContent = selected.size ? `Convert selected (${selected.size})` : "Convert selected"; }
 let qTimer;
@@ -214,7 +218,7 @@ async function showDetail(id) {
   const v = (p.video || []).map((x) => `${x.codec?.toUpperCase()} ${x.width}x${x.height} ${x.bit_depth}-bit${x.hdr ? " " + x.hdr : ""}${x.dv_profile ? " P" + x.dv_profile : ""}${x.bitrate ? " · " + (x.bitrate / 1e6).toFixed(1) + " Mbps" : ""}`).join("<br>");
   const au = (p.audio || []).map((x) => `${esc(x.language)}: ${esc(x.profile || x.codec)} ${x.channels}ch${x.default ? " (default)" : ""}`).join("<br>") || "None";
   const su = (p.subtitles || []).map((x) => `${esc(x.language)}: ${esc(x.codec)}${x.forced ? " (forced)" : ""}`).join("<br>") || "None";
-  $("#detail-body").innerHTML = `<h3 style="word-break:break-word">${esc(f.path.split("/").pop())}</h3>
+  $("#detail-body").innerHTML = `<div class="detail-head"><div class="poster big">${posterImg(f.id)}</div><h3 style="word-break:break-word">${esc(f.path.split("/").pop())}</h3></div>
     <div class="kv"><div>Folder</div><div>${esc(f.path.split("/").slice(0, -1).join("/"))}</div>
     <div>Size</div><div>${gb(f.size)}${p.duration ? " · " + Math.round(p.duration / 60) + " min" : ""}${p.bitrate ? " · " + (p.bitrate / 1e6).toFixed(1) + " Mbps" : ""}</div>
     <div>Container</div><div>${esc(p.container)}</div><div>Video</div><div>${v}</div><div>Audio</div><div>${au}</div><div>Subtitles</div><div>${su}</div></div>
