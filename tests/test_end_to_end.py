@@ -1,0 +1,86 @@
+"""Scan, rename and convert real (tiny) video files."""
+import os
+
+import pytest
+
+from conftest import HAS_FFMPEG, make_video
+
+pytestmark = pytest.mark.skipif(not HAS_FFMPEG, reason="ffmpeg not installed")
+
+
+def setup_library(env, files):
+    from directarr import config
+    movies = env / "media" / "Movies"
+    for rel, kwargs in files.items():
+        make_video(movies / rel, **kwargs)
+    s = config.Settings(libraries=[config.Library(path=str(movies), type="movies")], min_file_size_mb=0,
+                        encoder="libx265", schedule_enabled=False, min_savings_percent=0)
+    config.save(s)
+    return movies, s
+
+
+def test_scan_rename_undo(env):
+    from directarr import db, renamer, scanner
+    movies, _ = setup_library(env, {"Inception.2010.1080p.BluRay.x264/inception.mkv": {"subs": "srt"}})
+    (movies / "Inception.2010.1080p.BluRay.x264" / "inception.en.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nHi\n")
+    scanner.run_scan()
+    f = db.one("SELECT * FROM files")
+    assert f["status"] == "ok", f
+
+    counts = renamer.build_preview()
+    assert counts["pending"] == 1
+    r = db.one("SELECT * FROM renames WHERE status='pending'")
+    assert r["new_path"].endswith("Inception (2010)/Inception (2010).mkv")
+
+    assert renamer.apply([r["id"]])["renamed"] == 1
+    assert os.path.exists(r["new_path"])
+    assert os.path.exists(movies / "Inception (2010)" / "Inception (2010).en.srt")
+    assert not (movies / "Inception.2010.1080p.BluRay.x264").exists()  # empty folder removed
+
+    assert renamer.undo(r["id"])["ok"]
+    assert os.path.exists(r["old_path"])
+    assert (movies / "Inception.2010.1080p.BluRay.x264" / "inception.en.srt").exists()
+
+
+def test_flags_problem_files(env):
+    from directarr import db, scanner
+    setup_library(env, {
+        "AV1 Movie (2020)/AV1 Movie (2020).mkv": {"vcodec": "libaom-av1", "extra": ["-cpu-used", "8"]},
+        "Styled (2021)/Styled (2021).mkv": {"subs": "ass"},
+    })
+    scanner.run_scan()
+    by_name = {os.path.basename(r["path"]): r["status"] for r in db.rows("SELECT path, status FROM files")}
+    assert by_name["Styled (2021).mkv"] == "warning"
+    if "AV1 Movie (2020).mkv" in by_name:  # only if this ffmpeg has an AV1 encoder
+        assert by_name["AV1 Movie (2020).mkv"] in ("transcode", "error")
+
+
+def test_convert_h264_to_hevc(env):
+    from directarr import config, converter, db, scanner
+    movies, s = setup_library(env, {"Big (2019)/Big (2019).mp4": {"seconds": 3, "size": "640x360",
+                                                                   "subs": "mov_text"}})
+    scanner.run_scan()
+    f = db.one("SELECT * FROM files")
+    assert f["savings"] > 0
+    converter.enqueue([f["id"]])
+    job = db.one("SELECT * FROM jobs")
+    converter.state["encoders_available"] = ["libx265"]
+    converter.process(job, config.load())
+    job = db.one("SELECT * FROM jobs")
+    assert job["status"] == "done", job
+    from directarr import probe
+    out = probe.probe(str(movies / "Big (2019)" / "Big (2019).mp4"))
+    assert out["video"][0]["codec"] == "hevc"
+    assert len(out["audio"]) == 1 and len(out["subtitles"]) == 1
+    assert not list((env / "cache").glob("*"))  # temp file cleaned up
+
+
+def test_schedule_window():
+    from datetime import datetime
+    from directarr import config, converter
+    s = config.Settings(schedule_enabled=True, schedule_start="23:00", schedule_end="06:00")
+    assert converter.in_window(s, datetime(2026, 1, 1, 2, 0))
+    assert not converter.in_window(s, datetime(2026, 1, 1, 12, 0))
+    s2 = config.Settings(schedule_enabled=True, schedule_start="01:00", schedule_end="07:00")
+    assert converter.in_window(s2, datetime(2026, 1, 1, 3, 0))
+    assert not converter.in_window(s2, datetime(2026, 1, 1, 8, 0))

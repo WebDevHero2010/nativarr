@@ -1,0 +1,277 @@
+"use strict";
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const gb = (b) => (b >= 1e12 ? (b / 1e12).toFixed(2) + " TB" : b >= 1e9 ? (b / 1e9).toFixed(1) + " GB" : (b / 1e6).toFixed(0) + " MB");
+const STATUS_LABEL = { ok: "Direct play", warning: "Warning", transcode: "Transcode", error: "Unreadable" };
+
+async function api(path, opts = {}) {
+  const init = { ...opts, headers: { "Content-Type": "application/json" } };
+  if (opts.body && typeof opts.body !== "string") init.body = JSON.stringify(opts.body);
+  const r = await fetch(path, init);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.detail || data.error || `Request failed (${r.status})`);
+  return data;
+}
+function toast(msg) {
+  const t = $("#toast"); t.textContent = msg; t.classList.add("show");
+  clearTimeout(toast.timer); toast.timer = setTimeout(() => t.classList.remove("show"), 3500);
+}
+async function run(fn) { try { await fn(); } catch (e) { toast(e.message); } }
+
+// ------------------------------------------------------------------ tabs
+let current = "overview";
+function show(tab) {
+  current = tab;
+  $$("#tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+  $$(".tab").forEach((s) => s.classList.toggle("active", s.id === tab));
+  ({ overview: loadOverview, library: loadFiles, rename: loadRenames, convert: loadJobs, settings: loadSettings })[tab]?.();
+  history.replaceState(null, "", "#" + tab);
+}
+$$("#tabs button").forEach((b) => b.addEventListener("click", () => show(b.dataset.tab)));
+document.addEventListener("click", (e) => { const g = e.target.closest("[data-goto]"); if (g) { e.preventDefault(); show(g.dataset.goto); } });
+
+// ------------------------------------------------------------------ status bar
+let lastScanRunning = false;
+async function pollStatus() {
+  try {
+    const s = await api("/api/status");
+    const parts = [];
+    if (s.scan.running) parts.push(`Scanning ${s.scan.done}/${s.scan.total || "…"}`);
+    if (s.worker.status === "running") parts.push("Converting " + (s.worker.detail || ""));
+    else if (s.worker.status === "waiting") parts.push(s.worker.detail);
+    if (s.scan.last_error) parts.push("⚠ " + s.scan.last_error);
+    $("#activity").textContent = parts.join(" · ");
+    $("#profile-name").textContent = s.profile;
+    $("#setup-hint").classList.toggle("hidden", s.libraries > 0);
+    if (lastScanRunning && !s.scan.running && current === "overview") loadOverview();
+    lastScanRunning = s.scan.running;
+    if (current === "convert") renderWorker(s.worker);
+  } catch (e) { $("#activity").textContent = "Can't reach Directarr"; }
+}
+setInterval(pollStatus, 3000);
+
+// ------------------------------------------------------------------ overview
+async function loadOverview() {
+  const d = await api("/api/summary");
+  const st = d.by_status;
+  $("#stats").innerHTML = [
+    ["", d.files, "Files", gb(d.size) + " total", ""],
+    ["ok", st.ok || 0, "Direct play", "", "ok"],
+    ["warn", st.warning || 0, "Warnings", "", "warning"],
+    ["bad", st.transcode || 0, "Will transcode", "", "transcode"],
+    ["save", gb(d.savings), "Could be saved", `${d.candidates} file${d.candidates === 1 ? "" : "s"} as HEVC`, "cand"],
+    ["save", gb(d.saved), "Saved so far", `${d.converted} converted`, ""],
+  ].map(([cls, n, l, sub, f]) => `<div class="stat ${cls}" data-filter="${f}"><div class="n">${n}</div><div class="l">${l}${sub ? " · " + sub : ""}</div></div>`).join("");
+  $$("#stats .stat").forEach((el) => el.addEventListener("click", () => {
+    const f = el.dataset.filter; if (!f) return;
+    $("#f-status").value = f === "cand" ? "" : f; $("#f-cand").checked = f === "cand";
+    if (f === "cand") $("#f-sort").value = "savings";
+    page = 0; show("library");
+  }));
+  const list = d.issues;
+  $("#issue-list").innerHTML = list.length
+    ? list.map((i) => `<div class="issue" data-q="${esc(i.message)}"><span class="pill ${i.severity}">${i.severity === "transcode" ? "Transcode" : i.severity === "warning" ? "Warning" : "Info"}</span><div><div>${esc(i.message)}</div><div class="muted">${esc(i.fix)}</div></div><span class="count">${i.count} file${i.count === 1 ? "" : "s"}</span></div>`).join("")
+    : `<p class="muted">${d.files ? "Nothing found. Everything should direct play. 🎉" : "Run a scan to see results."}</p>`;
+  $$("#issue-list .issue").forEach((el) => el.addEventListener("click", () => { issueFilter = el.dataset.q; $("#f-status").value = ""; page = 0; show("library"); }));
+}
+$("#scan-btn").addEventListener("click", () => run(async () => { await api("/api/scan", { method: "POST" }); toast("Scan started"); pollStatus(); }));
+$("#full-scan-btn").addEventListener("click", () => run(async () => { await api("/api/scan?full=true", { method: "POST" }); toast("Full rescan started"); pollStatus(); }));
+
+// ------------------------------------------------------------------ library
+let page = 0, issueFilter = "";
+const PAGE = 100;
+const selected = new Set();
+async function loadFiles() {
+  const p = new URLSearchParams({ q: $("#f-q").value, status: $("#f-status").value, sort: $("#f-sort").value,
+    candidates: $("#f-cand").checked, issue: issueFilter, limit: PAGE, offset: page * PAGE });
+  const d = await api("/api/files?" + p);
+  $("#lib-count").textContent = `${d.total} file${d.total === 1 ? "" : "s"}` + (issueFilter ? ` with “${issueFilter}” (clear search to reset)` : "");
+  $("#page").textContent = `Page ${page + 1} of ${Math.max(1, Math.ceil(d.total / PAGE))}`;
+  $("#prev").disabled = page === 0; $("#next").disabled = (page + 1) * PAGE >= d.total;
+  $("#file-table tbody").innerHTML = d.items.map((f) => {
+    const top = f.issues.filter((i) => i.category !== "space").slice(0, 2).map((i) => esc(i.message)).join(" · ");
+    return `<tr>
+      <td><input type="checkbox" class="sel" value="${f.id}" ${selected.has(f.id) ? "checked" : ""} ${f.savings ? "" : "disabled"}></td>
+      <td class="name"><a href="#" data-id="${f.id}"><div class="f">${esc(f.name)}</div></a><div class="d">${esc(f.folder)}</div>${top ? `<div class="issues-mini">${top}</div>` : ""}${f.error ? `<div class="issues-mini">${esc(f.error)}</div>` : ""}</td>
+      <td>${esc(f.video)}</td><td>${esc(f.audio)}</td>
+      <td class="num">${gb(f.size)}</td><td class="num">${f.savings ? gb(f.savings) : "—"}</td>
+      <td><span class="pill ${f.status}">${STATUS_LABEL[f.status] || f.status}</span></td></tr>`;
+  }).join("") || `<tr><td colspan="7" class="muted">No files match.</td></tr>`;
+  $$("#file-table .sel").forEach((c) => c.addEventListener("change", () => { c.checked ? selected.add(+c.value) : selected.delete(+c.value); updateSel(); }));
+  $$("#file-table a[data-id]").forEach((a) => a.addEventListener("click", (e) => { e.preventDefault(); showDetail(a.dataset.id); }));
+  $("#sel-all").checked = false; updateSel();
+}
+function updateSel() { $("#queue-selected").disabled = !selected.size; $("#queue-selected").textContent = selected.size ? `Convert selected (${selected.size})` : "Convert selected"; }
+let qTimer;
+$("#f-q").addEventListener("input", () => { clearTimeout(qTimer); qTimer = setTimeout(() => { if (!$("#f-q").value) issueFilter = ""; page = 0; loadFiles(); }, 300); });
+["#f-status", "#f-sort", "#f-cand"].forEach((s) => $(s).addEventListener("change", () => { page = 0; loadFiles(); }));
+$("#prev").addEventListener("click", () => { page--; loadFiles(); });
+$("#next").addEventListener("click", () => { page++; loadFiles(); });
+$("#sel-all").addEventListener("change", (e) => { $$("#file-table .sel:not(:disabled)").forEach((c) => { c.checked = e.target.checked; c.checked ? selected.add(+c.value) : selected.delete(+c.value); }); updateSel(); });
+$("#queue-selected").addEventListener("click", () => run(async () => {
+  const r = await api("/api/jobs", { method: "POST", body: { file_ids: [...selected] } });
+  selected.clear(); toast(`${r.added} added to the convert queue`); loadFiles();
+}));
+
+async function showDetail(id) {
+  const f = await api("/api/files/" + id);
+  const p = f.probe || {}, a = f.analysis || { issues: [] };
+  const v = (p.video || []).map((x) => `${x.codec?.toUpperCase()} ${x.width}x${x.height} ${x.bit_depth}-bit${x.hdr ? " " + x.hdr : ""}${x.dv_profile ? " P" + x.dv_profile : ""}${x.bitrate ? " · " + (x.bitrate / 1e6).toFixed(1) + " Mbps" : ""}`).join("<br>");
+  const au = (p.audio || []).map((x) => `${esc(x.language)}: ${esc(x.profile || x.codec)} ${x.channels}ch${x.default ? " (default)" : ""}`).join("<br>") || "None";
+  const su = (p.subtitles || []).map((x) => `${esc(x.language)}: ${esc(x.codec)}${x.forced ? " (forced)" : ""}`).join("<br>") || "None";
+  $("#detail-body").innerHTML = `<h3 style="word-break:break-word">${esc(f.path.split("/").pop())}</h3>
+    <div class="kv"><div>Folder</div><div>${esc(f.path.split("/").slice(0, -1).join("/"))}</div>
+    <div>Size</div><div>${gb(f.size)}${p.duration ? " · " + Math.round(p.duration / 60) + " min" : ""}${p.bitrate ? " · " + (p.bitrate / 1e6).toFixed(1) + " Mbps" : ""}</div>
+    <div>Container</div><div>${esc(p.container)}</div><div>Video</div><div>${v}</div><div>Audio</div><div>${au}</div><div>Subtitles</div><div>${su}</div></div>
+    <h4>Findings</h4>${a.issues.length ? a.issues.map((i) => `<div class="issue"><span class="pill ${i.severity}">${i.severity}</span><div>${esc(i.message)}<div class="muted">${esc(i.fix)}</div></div></div>`).join("") : '<p class="muted">Direct plays with no issues.</p>'}
+    ${f.probe_error ? `<p class="muted">${esc(f.probe_error)}</p>` : ""}
+    ${f.savings ? `<div class="row"><button class="primary" id="d-queue">Convert to HEVC</button></div>` : ""}`;
+  $("#d-queue")?.addEventListener("click", () => run(async () => { await api("/api/jobs", { method: "POST", body: { file_ids: [f.id] } }); toast("Added to the queue"); $("#detail").close(); }));
+  $("#detail").showModal();
+}
+
+// ------------------------------------------------------------------ rename
+const rsel = new Set();
+async function loadRenames() {
+  const status = $("#r-status").value;
+  const rows = await api("/api/renames?status=" + status);
+  rsel.clear();
+  const canPick = status === "pending" || status === "conflict" || status === "unmatched";
+  $("#rename-table tbody").innerHTML = rows.map((r) => `<tr>
+    <td>${canPick ? `<input type="checkbox" class="rs" value="${r.id}">` : ""}</td>
+    <td class="name"><div class="f">${esc(r.old_path.split("/").pop())}</div><div class="d">${esc(r.old_path.split("/").slice(0, -1).join("/"))}</div></td>
+    <td class="name">${r.new_path ? `<div class="f">${esc(r.new_path.split("/").pop())}</div><div class="d">${esc(r.new_path.split("/").slice(0, -1).join("/"))}</div>` : ""}${r.note ? `<div class="issues-mini">${esc(r.note)}</div>` : ""}</td>
+    <td>${r.source === "plex" ? "Plex" : r.source === "filename" ? "File name" : ""}</td>
+    <td>${status === "applied" ? `<button class="small undo" data-id="${r.id}">Undo</button>` : ""}</td></tr>`).join("")
+    || `<tr><td colspan="5" class="muted">Nothing here. Click “Find files to rename” to check your library.</td></tr>`;
+  $$("#rename-table .rs").forEach((c) => c.addEventListener("change", () => { c.checked ? rsel.add(+c.value) : rsel.delete(+c.value); updRsel(); }));
+  $$("#rename-table .undo").forEach((b) => b.addEventListener("click", () => run(async () => {
+    const r = await api(`/api/renames/${b.dataset.id}/undo`, { method: "POST" });
+    toast(r.ok ? "Rename undone" : r.error); loadRenames();
+  })));
+  $("#rsel-all").checked = false; updRsel();
+  $("#apply-btn").classList.toggle("hidden", status !== "pending");
+}
+function updRsel() { $("#apply-btn").disabled = !rsel.size; $("#dismiss-btn").disabled = !rsel.size; }
+$("#rsel-all").addEventListener("change", (e) => { $$("#rename-table .rs").forEach((c) => { c.checked = e.target.checked; c.checked ? rsel.add(+c.value) : rsel.delete(+c.value); }); updRsel(); });
+$("#r-status").addEventListener("change", loadRenames);
+$("#preview-btn").addEventListener("click", () => run(async () => {
+  $("#rename-msg").textContent = "Checking names…";
+  const c = await api("/api/renames/preview", { method: "POST" });
+  $("#rename-msg").textContent = `${c.pending} to rename · ${c.conflict} conflicts · ${c.unmatched} couldn't be matched · ${c.already_ok} already named correctly` + (c.plex_error ? ` · Plex: ${c.plex_error} (used file names instead)` : "");
+  $("#r-status").value = "pending"; loadRenames();
+}));
+$("#apply-btn").addEventListener("click", () => run(async () => {
+  if (!confirm(`Rename ${rsel.size} file(s)? You can undo each one afterwards.`)) return;
+  const r = await api("/api/renames/apply", { method: "POST", body: { ids: [...rsel] } });
+  toast(`Renamed ${r.renamed} file(s)` + (r.errors.length ? `, ${r.errors.length} failed` : "")); loadRenames();
+}));
+$("#dismiss-btn").addEventListener("click", () => run(async () => { await api("/api/renames/dismiss", { method: "POST", body: { ids: [...rsel] } }); loadRenames(); }));
+
+// ------------------------------------------------------------------ convert
+function renderWorker(w) {
+  const label = { idle: "Idle", running: "Converting", waiting: "Waiting" }[w.status] || w.status;
+  $("#worker-card").innerHTML = `<h3>${label}${w.paused ? " (paused)" : ""}</h3><div class="muted">${esc(w.detail || (w.status === "idle" ? "Nothing in the queue." : ""))}</div><div class="muted">Encoder: ${esc(w.encoder || "detecting…")}${w.encoders_available?.length ? " · available: " + w.encoders_available.join(", ") : ""}</div>`;
+  $("#pause-btn").textContent = w.paused ? "Resume" : "Pause";
+  $("#pause-btn").dataset.paused = w.paused ? "1" : "";
+  if (w.status === "running") loadJobs(true);
+}
+let jobsLoading = false;
+async function loadJobs(quiet) {
+  if (jobsLoading) return; jobsLoading = true;
+  try {
+    const jobs = await api("/api/jobs");
+    $("#job-table tbody").innerHTML = jobs.map((j) => `<tr>
+      <td class="name"><div class="f">${esc(j.path.split("/").pop())}</div></td>
+      <td><span class="pill ${j.status}">${j.status}</span></td>
+      <td>${j.status === "running" ? `<div class="bar"><div style="width:${j.progress}%"></div></div><span class="muted">${j.progress.toFixed(0)}%</span>` : ""}</td>
+      <td>${esc(j.message || (j.old_size ? gb(j.old_size) : ""))}</td>
+      <td>${j.status === "queued" || j.status === "running" ? `<button class="small cancel" data-id="${j.id}">Cancel</button>` : ""}</td></tr>`).join("")
+      || `<tr><td colspan="5" class="muted">The queue is empty. Pick files in Library, or queue every candidate above.</td></tr>`;
+    $$("#job-table .cancel").forEach((b) => b.addEventListener("click", () => run(async () => { await api(`/api/jobs/${b.dataset.id}/cancel`, { method: "POST" }); loadJobs(); })));
+    if (!quiet) pollStatus();
+  } finally { jobsLoading = false; }
+}
+$("#queue-all").addEventListener("click", () => run(async () => {
+  if (!confirm("Queue every space-saving candidate? Originals are replaced only after the new file passes checks.")) return;
+  const r = await api("/api/jobs", { method: "POST", body: { all_candidates: true } }); toast(`${r.added} added`); loadJobs();
+}));
+$("#pause-btn").addEventListener("click", () => run(async () => { await api($("#pause-btn").dataset.paused ? "/api/queue/resume" : "/api/queue/pause", { method: "POST" }); pollStatus(); }));
+$("#clear-btn").addEventListener("click", () => run(async () => { await api("/api/jobs/finished", { method: "DELETE" }); loadJobs(); }));
+
+// ------------------------------------------------------------------ settings
+let settings = null;
+function libLine(l = { path: "", type: "movies" }) {
+  const div = document.createElement("div"); div.className = "libline";
+  div.innerHTML = `<input class="lp" value="${esc(l.path)}" placeholder="/media/Movies"><select class="lt"><option value="movies">Movies</option><option value="tv">TV shows</option></select><button type="button" class="small rm">Remove</button>`;
+  $(".lt", div).value = l.type; div.dataset.section = l.plex_section || "";
+  $(".rm", div).addEventListener("click", () => div.remove());
+  $("#libs").appendChild(div);
+}
+function mapLine(m = { plex: "", local: "" }) {
+  const div = document.createElement("div"); div.className = "mapline";
+  div.innerHTML = `<input class="mp" value="${esc(m.plex)}" placeholder="Plex path: /volume1/video"><span>→</span><input class="ml" value="${esc(m.local)}" placeholder="Here: /media"><button type="button" class="small rm">Remove</button>`;
+  $(".rm", div).addEventListener("click", () => div.remove());
+  $("#maps").appendChild(div);
+}
+async function loadSettings() {
+  const [s, profiles, st] = await Promise.all([api("/api/settings"), api("/api/profiles"), api("/api/status")]);
+  settings = s;
+  $("#profile-select").innerHTML = profiles.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("");
+  const form = $("#settings-form");
+  for (const el of form.elements) {
+    if (!el.name || !(el.name in s)) continue;
+    if (el.type === "checkbox") el.checked = !!s[el.name]; else el.value = s[el.name];
+  }
+  $("#libs").innerHTML = ""; s.libraries.forEach(libLine);
+  $("#maps").innerHTML = ""; s.path_mappings.forEach(mapLine);
+  const av = st.worker.encoders_available || [];
+  $("#enc-available").textContent = av.length ? "Working on this system: " + av.join(", ") : "Checking which encoders work…";
+}
+function collect() {
+  const form = $("#settings-form"), out = {};
+  for (const el of form.elements) {
+    if (!el.name) continue;
+    out[el.name] = el.type === "checkbox" ? el.checked : el.type === "number" ? Number(el.value) : el.value;
+  }
+  out.libraries = $$("#libs .libline").map((d) => ({ path: $(".lp", d).value.trim(), type: $(".lt", d).value, plex_section: d.dataset.section || null })).filter((l) => l.path);
+  out.path_mappings = $$("#maps .mapline").map((d) => ({ plex: $(".mp", d).value.trim(), local: $(".ml", d).value.trim() })).filter((m) => m.plex && m.local);
+  return out;
+}
+$("#settings-form").addEventListener("submit", (e) => { e.preventDefault(); run(async () => {
+  await api("/api/settings", { method: "PUT", body: collect() });
+  $("#save-msg").textContent = "Saved"; setTimeout(() => ($("#save-msg").textContent = ""), 2500); loadSettings();
+}); });
+$("#add-map").addEventListener("click", () => mapLine());
+$("#plex-test").addEventListener("click", () => run(async () => {
+  const c = collect(); $("#plex-result").textContent = "Testing…";
+  try {
+    const r = await api("/api/plex/test", { method: "POST", body: { plex_url: c.plex_url, plex_token: c.plex_token } });
+    $("#plex-result").textContent = `Connected to Plex ${r.version}. Libraries: ${r.sections.map((s) => s.title).join(", ")}. Save settings to keep this.`;
+  } catch (e) { $("#plex-result").textContent = e.message; }
+}));
+$("#plex-import").addEventListener("click", () => run(async () => {
+  await api("/api/settings", { method: "PUT", body: collect() });
+  const r = await api("/api/plex/import", { method: "POST" });
+  let msg = `Added ${r.added.length} librar${r.added.length === 1 ? "y" : "ies"}.`;
+  if (r.missing.length) msg += ` Not found here: ${r.missing.map((m) => m.local).join(", ")}. Add a path mapping, then try again.`;
+  toast(msg); loadSettings();
+}));
+
+// folder picker
+let pickPath = "/";
+async function browse(path) {
+  const d = await api("/api/browse?path=" + encodeURIComponent(path));
+  pickPath = d.path; $("#picker-path").textContent = d.path;
+  $("#picker-list").innerHTML = (d.parent ? `<li data-p="${esc(d.parent)}">⬆ Up</li>` : "") + d.dirs.map((x) => `<li data-p="${esc((d.path === "/" ? "" : d.path) + "/" + x)}">📁 ${esc(x)}</li>`).join("");
+  $$("#picker-list li").forEach((li) => li.addEventListener("click", () => run(() => browse(li.dataset.p))));
+}
+$("#add-lib").addEventListener("click", () => run(async () => { await browse("/media").catch(() => browse("/")); $("#picker").showModal(); }));
+$("#picker-ok").addEventListener("click", () => { libLine({ path: pickPath, type: $("#picker-type").value }); $("#picker").close(); toast("Folder added. Save settings to keep it."); });
+$("#picker-cancel").addEventListener("click", () => $("#picker").close());
+
+// ------------------------------------------------------------------ start
+window.addEventListener("hashchange", () => { const t = location.hash.slice(1); if (t && t !== current && $("#" + t)) show(t); });
+pollStatus();
+show(location.hash.slice(1) || "overview");

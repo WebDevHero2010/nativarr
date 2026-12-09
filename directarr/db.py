@@ -1,0 +1,120 @@
+"""Small SQLite layer. One connection per call keeps things thread-safe and simple."""
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from contextlib import contextmanager
+from typing import Any, Iterator
+
+from . import config
+
+_write_lock = threading.Lock()
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS files (
+    id INTEGER PRIMARY KEY,
+    path TEXT UNIQUE NOT NULL,
+    library TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime REAL NOT NULL,
+    probe TEXT,
+    analysis TEXT,
+    status TEXT,
+    savings INTEGER DEFAULT 0,
+    probe_error TEXT,
+    scanned_at REAL
+);
+CREATE INDEX IF NOT EXISTS files_status ON files(status);
+
+CREATE TABLE IF NOT EXISTS renames (
+    id INTEGER PRIMARY KEY,
+    file_id INTEGER,
+    old_path TEXT NOT NULL,
+    new_path TEXT NOT NULL,
+    source TEXT,
+    status TEXT NOT NULL,
+    note TEXT,
+    moves TEXT,
+    created_at REAL,
+    applied_at REAL
+);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY,
+    file_id INTEGER,
+    path TEXT NOT NULL,
+    status TEXT NOT NULL,
+    progress REAL DEFAULT 0,
+    encoder TEXT,
+    old_size INTEGER,
+    new_size INTEGER,
+    message TEXT,
+    created_at REAL,
+    started_at REAL,
+    finished_at REAL
+);
+"""
+
+
+def _path():
+    config.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    return config.CONFIG_DIR / "directarr.db"
+
+
+@contextmanager
+def connect(write: bool = False) -> Iterator[sqlite3.Connection]:
+    conn = sqlite3.connect(_path(), timeout=30)
+    conn.row_factory = sqlite3.Row
+    try:
+        if write:
+            with _write_lock:
+                yield conn
+                conn.commit()
+        else:
+            yield conn
+    finally:
+        conn.close()
+
+
+def init() -> None:
+    with connect(write=True) as c:
+        c.execute("PRAGMA journal_mode=WAL")
+        c.executescript(SCHEMA)
+        cols = {r[1] for r in c.execute("PRAGMA table_info(files)")}
+        if "no_convert" not in cols:  # databases from early builds
+            c.execute("ALTER TABLE files ADD COLUMN no_convert INTEGER DEFAULT 0")
+        # Jobs that were running when the app stopped go back to the queue.
+        c.execute("UPDATE jobs SET status='queued', progress=0 WHERE status='running'")
+
+
+def rows(sql: str, params: tuple | list = ()) -> list[dict[str, Any]]:
+    with connect() as c:
+        return [dict(r) for r in c.execute(sql, params).fetchall()]
+
+
+def one(sql: str, params: tuple | list = ()) -> dict[str, Any] | None:
+    with connect() as c:
+        r = c.execute(sql, params).fetchone()
+        return dict(r) if r else None
+
+
+def execute(sql: str, params: tuple | list = ()) -> int:
+    with connect(write=True) as c:
+        cur = c.execute(sql, params)
+        return cur.lastrowid or cur.rowcount
+
+
+def executemany(sql: str, seq: list) -> None:
+    with connect(write=True) as c:
+        c.executemany(sql, seq)
+
+
+def loads(value: str | None) -> Any:
+    return json.loads(value) if value else None
+
+
+def now() -> float:
+    return time.time()

@@ -1,0 +1,310 @@
+"""Web server: JSON API plus the dashboard."""
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import os
+import secrets
+import threading
+from pathlib import Path
+from typing import Any
+
+from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+
+from . import __version__, config, converter, db, plex, profiles, renamer, scanner
+
+logging.basicConfig(level=os.environ.get("DIRECTARR_LOG_LEVEL", "INFO"),
+                    format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("directarr")
+
+STATIC = Path(__file__).parent / "static"
+USER = os.environ.get("DIRECTARR_USERNAME", "")
+PASSWORD = os.environ.get("DIRECTARR_PASSWORD", "")
+TOKEN_MASK = "••••••••"
+
+app = FastAPI(title="Directarr", version=__version__)
+
+
+@app.middleware("http")
+async def basic_auth(request: Request, call_next):
+    if PASSWORD and request.url.path != "/health":
+        header = request.headers.get("authorization", "")
+        ok = False
+        if header.lower().startswith("basic "):
+            try:
+                user, _, pw = base64.b64decode(header[6:]).decode().partition(":")
+                ok = secrets.compare_digest(user, USER or user) and secrets.compare_digest(pw, PASSWORD)
+            except (ValueError, UnicodeDecodeError):
+                ok = False
+        if not ok:
+            return Response(status_code=401, headers={"WWW-Authenticate": 'Basic realm="Directarr"'})
+    return await call_next(request)
+
+
+@app.on_event("startup")
+def startup() -> None:
+    db.init()
+    threading.Thread(target=converter.worker_loop, daemon=True, name="convert").start()
+    threading.Thread(target=scanner.scheduler_loop, daemon=True, name="scheduler").start()
+    log.info("Directarr %s started. Config: %s", __version__, config.CONFIG_DIR)
+
+
+@app.get("/health")
+def health():
+    return {"ok": True}
+
+
+@app.get("/")
+def index():
+    return FileResponse(STATIC / "index.html")
+
+
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+
+# ---------------------------------------------------------------- status & summary
+
+@app.get("/api/status")
+def status():
+    s = config.load()
+    return {"version": __version__, "scan": scanner.state, "worker": converter.state,
+            "libraries": len(s.libraries), "plex": plex.configured(s),
+            "profile": profiles.get(s.device_profile).get("name")}
+
+
+@app.get("/api/summary")
+def summary():
+    totals = db.one("SELECT COUNT(*) n, COALESCE(SUM(size),0) size, COALESCE(SUM(savings),0) savings, "
+                    "SUM(savings > 0) candidates FROM files") or {}
+    by_status = {r["status"]: r["n"] for r in db.rows("SELECT status, COUNT(*) n FROM files GROUP BY status")}
+    issues: dict[str, dict[str, Any]] = {}
+    for r in db.rows("SELECT analysis FROM files WHERE analysis IS NOT NULL"):
+        for i in json.loads(r["analysis"])["issues"]:
+            if i["category"] == "space":
+                continue
+            key = i["message"].split("(")[0].strip()
+            entry = issues.setdefault(key, {"message": key, "severity": i["severity"], "count": 0, "fix": i["fix"]})
+            entry["count"] += 1
+    saved = db.one("SELECT COALESCE(SUM(old_size - new_size),0) saved, COUNT(*) n FROM jobs WHERE status='done'") or {}
+    return {"files": totals.get("n", 0), "size": totals.get("size", 0), "savings": totals.get("savings", 0),
+            "candidates": totals.get("candidates") or 0, "by_status": by_status,
+            "issues": sorted(issues.values(), key=lambda x: ({"transcode": 0, "warning": 1}.get(x["severity"], 2), -x["count"])),
+            "saved": saved.get("saved", 0), "converted": saved.get("n", 0)}
+
+
+# ---------------------------------------------------------------- files
+
+SORTS = {"path": "path", "size": "size DESC", "savings": "savings DESC", "status": "status"}
+
+
+@app.get("/api/files")
+def files(status: str = "", q: str = "", issue: str = "", candidates: bool = False, sort: str = "path",
+          limit: int = 100, offset: int = 0):
+    where, params = [], []
+    if status:
+        where.append("status=?")
+        params.append(status)
+    if q:
+        where.append("path LIKE ?")
+        params.append(f"%{q}%")
+    if issue:
+        where.append("analysis LIKE ?")
+        params.append(f"%{issue}%")
+    if candidates:
+        where.append("savings > 0")
+    clause = ("WHERE " + " AND ".join(where)) if where else ""
+    total = db.one(f"SELECT COUNT(*) n FROM files {clause}", params)["n"]
+    rows = db.rows(f"SELECT id, path, library, kind, size, status, savings, analysis, probe, probe_error FROM files "
+                   f"{clause} ORDER BY {SORTS.get(sort, 'path')} LIMIT ? OFFSET ?", [*params, min(limit, 500), offset])
+    items = []
+    for r in rows:
+        p = json.loads(r["probe"]) if r["probe"] else {}
+        a = json.loads(r["analysis"]) if r["analysis"] else {"issues": []}
+        v = (p.get("video") or [{}])[0]
+        items.append({
+            "id": r["id"], "path": r["path"], "name": os.path.basename(r["path"]),
+            "folder": os.path.relpath(os.path.dirname(r["path"]), r["library"]),
+            "size": r["size"], "status": r["status"], "savings": r["savings"], "error": r["probe_error"],
+            "video": f"{(v.get('codec') or '?').upper()} {v.get('height') or ''}p"
+                     + (f" {v['hdr'].replace('_', ' ').upper()}" if v.get("hdr") else ""),
+            "audio": ", ".join(sorted({(a.get("codec") or "?").upper() for a in p.get("audio") or []})),
+            "issues": a["issues"],
+        })
+    return {"total": total, "items": items}
+
+
+@app.get("/api/files/{fid}")
+def file_detail(fid: int):
+    r = db.one("SELECT * FROM files WHERE id=?", (fid,))
+    if not r:
+        raise HTTPException(404)
+    r["probe"] = db.loads(r["probe"])
+    r["analysis"] = db.loads(r["analysis"])
+    return r
+
+
+@app.post("/api/scan")
+def scan(full: bool = False):
+    if not config.load().libraries:
+        raise HTTPException(400, "Add a library folder in Settings first")
+    return {"started": scanner.start_scan(full)}
+
+
+# ---------------------------------------------------------------- settings
+
+@app.get("/api/settings")
+def get_settings():
+    data = config.load().model_dump()
+    if data["plex_token"]:
+        data["plex_token"] = TOKEN_MASK
+    return data
+
+
+@app.put("/api/settings")
+def put_settings(data: dict = Body(...)):
+    current = config.load()
+    if data.get("plex_token") == TOKEN_MASK:
+        data["plex_token"] = current.plex_token
+    try:
+        new = config.Settings.model_validate({**current.model_dump(), **data})
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    for lib in new.libraries:
+        if not os.path.isdir(lib.path):
+            raise HTTPException(400, f"Folder not found inside the container: {lib.path}")
+    config.save(new)
+    plex.clear_cache()
+    if new.encoder != current.encoder or new.vaapi_device != current.vaapi_device:
+        converter.detect_encoders(new)
+    threading.Thread(target=scanner.reanalyze_all, daemon=True).start()
+    return get_settings()
+
+
+@app.get("/api/profiles")
+def list_profiles():
+    return [{"id": k, "name": v.get("name", k)} for k, v in profiles.all_profiles().items()]
+
+
+@app.get("/api/browse")
+def browse(path: str = "/"):
+    """List folders so libraries can be picked in the UI."""
+    path = os.path.abspath(path or "/")
+    try:
+        dirs = sorted(d for d in os.listdir(path) if os.path.isdir(os.path.join(path, d))
+                      and not d.startswith((".", "@", "#")))
+    except OSError as e:
+        raise HTTPException(400, str(e)) from e
+    return {"path": path, "parent": os.path.dirname(path) if path != "/" else None, "dirs": dirs}
+
+
+@app.post("/api/plex/test")
+def plex_test(data: dict = Body(default={})):
+    s = config.load()
+    trial = s.model_copy(update={k: v for k, v in data.items() if k in ("plex_url", "plex_token") and v and v != TOKEN_MASK})
+    try:
+        info = plex.test(trial)
+        return {"ok": True, **info, "sections": plex.sections(trial)}
+    except plex.PlexError as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
+
+
+@app.post("/api/plex/import")
+def plex_import():
+    """Create libraries from Plex's own sections (paths translated with the path mappings)."""
+    s = config.load()
+    try:
+        secs = plex.sections(s)
+    except plex.PlexError as e:
+        raise HTTPException(400, str(e)) from e
+    added, missing = [], []
+    existing = {lb.path for lb in s.libraries}
+    libs = list(s.libraries)
+    for sec in secs:
+        for loc in sec["locations"]:
+            local = config.map_plex_path(loc, s)
+            if not os.path.isdir(local):
+                missing.append({"plex": loc, "local": local, "title": sec["title"]})
+                continue
+            if local in existing:
+                libs = [lb.model_copy(update={"plex_section": sec["key"]}) if lb.path == local else lb for lb in libs]
+                continue
+            libs.append(config.Library(path=local, type=sec["type"], plex_section=sec["key"]))
+            added.append(local)
+    config.save(s.model_copy(update={"libraries": libs}))
+    return {"added": added, "missing": missing}
+
+
+# ---------------------------------------------------------------- renames
+
+@app.post("/api/renames/preview")
+def rename_preview():
+    return renamer.build_preview()
+
+
+@app.get("/api/renames")
+def rename_list(status: str = "pending"):
+    return db.rows("SELECT * FROM renames WHERE status=? ORDER BY old_path LIMIT 2000", (status,))
+
+
+@app.post("/api/renames/apply")
+def rename_apply(data: dict = Body(...)):
+    return renamer.apply([int(i) for i in data.get("ids", [])])
+
+
+@app.post("/api/renames/dismiss")
+def rename_dismiss(data: dict = Body(...)):
+    renamer.dismiss([int(i) for i in data.get("ids", [])])
+    return {"ok": True}
+
+
+@app.post("/api/renames/{rid}/undo")
+def rename_undo(rid: int):
+    return renamer.undo(rid)
+
+
+# ---------------------------------------------------------------- convert queue
+
+@app.get("/api/jobs")
+def jobs(limit: int = 200):
+    return db.rows("SELECT * FROM jobs ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, "
+                   "COALESCE(finished_at, created_at) DESC LIMIT ?", (limit,))
+
+
+@app.post("/api/jobs")
+def add_jobs(data: dict = Body(...)):
+    ids = [int(i) for i in data.get("file_ids", [])]
+    if data.get("all_candidates"):
+        ids = [r["id"] for r in db.rows("SELECT id FROM files WHERE savings > 0 ORDER BY savings DESC")]
+    return {"added": converter.enqueue(ids)}
+
+
+@app.post("/api/jobs/{jid}/cancel")
+def cancel_job(jid: int):
+    converter.cancel(jid)
+    return {"ok": True}
+
+
+@app.delete("/api/jobs/finished")
+def clear_finished():
+    db.execute("DELETE FROM jobs WHERE status IN ('done','failed','skipped','cancelled')")
+    return {"ok": True}
+
+
+@app.post("/api/queue/pause")
+def pause():
+    converter.set_paused(True)
+    return converter.state
+
+
+@app.post("/api/queue/resume")
+def resume():
+    converter.set_paused(False)
+    return converter.state
+
+
+@app.post("/api/encoders/detect")
+def encoders():
+    return {"available": converter.detect_encoders()}

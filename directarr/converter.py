@@ -1,0 +1,346 @@
+"""Background queue that re-encodes video to HEVC, verifies the result, then swaps it in."""
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+import signal
+import subprocess
+import threading
+import time
+from datetime import datetime
+from typing import Any
+
+from . import config, db, plex, probe, scanner
+
+log = logging.getLogger("directarr.convert")
+
+FFMPEG = "ffmpeg"
+MP4_EXTS = {".mp4", ".m4v", ".mov"}
+KEEP_EXTS = MP4_EXTS | {".mkv"}
+
+state: dict[str, Any] = {"status": "idle", "detail": "", "job_id": None, "paused": False, "encoder": None,
+                         "encoders_available": []}
+_wake = threading.Event()
+_cancel: set[int] = set()
+
+
+# ---------------------------------------------------------------- encoders
+
+def _try(cmd: list[str]) -> bool:
+    try:
+        return subprocess.run(cmd, capture_output=True, timeout=30).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def detect_encoders(s: config.Settings | None = None) -> list[str]:
+    s = s or config.load()
+    test_src = ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24", "-frames:v", "5"]
+    found = []
+    if os.path.exists(s.vaapi_device) and _try(
+            [FFMPEG, "-hide_banner", "-v", "error", "-vaapi_device", s.vaapi_device, *test_src,
+             "-vf", "format=nv12,hwupload", "-c:v", "hevc_vaapi", "-f", "null", "-"]):
+        found.append("hevc_vaapi")
+    if os.path.exists("/dev/dri") and _try(
+            [FFMPEG, "-hide_banner", "-v", "error", "-init_hw_device", "qsv=hw", "-filter_hw_device", "hw",
+             *test_src, "-vf", "format=nv12,hwupload=extra_hw_frames=64", "-c:v", "hevc_qsv", "-f", "null", "-"]):
+        found.append("hevc_qsv")
+    if _try([FFMPEG, "-hide_banner", "-v", "error", *test_src, "-c:v", "libx265", "-f", "null", "-"]):
+        found.append("libx265")
+    state["encoders_available"] = found
+    return found
+
+
+def choose_encoder(s: config.Settings) -> str:
+    available = state["encoders_available"] or detect_encoders(s)
+    if s.encoder != "auto" and s.encoder in available:
+        return s.encoder
+    return available[0] if available else "libx265"
+
+
+def output_ext(src: str) -> str:
+    ext = os.path.splitext(src)[1].lower()
+    return ext if ext in KEEP_EXTS else ".mkv"
+
+
+def build_commands(src: str, dst: str, encoder: str, s: config.Settings, info: dict) -> list[list[str]]:
+    """Return one or more ffmpeg commands to try in order (hardware decode first, then fallbacks)."""
+    is_mp4 = os.path.splitext(dst)[1].lower() in MP4_EXTS
+    v = (info.get("video") or [{}])[0]
+    ten_bit = (v.get("bit_depth") or 8) > 8
+    maps = ["-map", "0:v:0", "-map", "0:a?", "-map", "0:s?"]
+    if not is_mp4:
+        maps += ["-map", "0:t?"]  # fonts for styled subtitles
+    # "-c copy" must come before the video encoder option, or it overrides it.
+    copy = [*maps, "-c", "copy"]
+    tail = ["-map_metadata", "0", "-map_chapters", "0"]
+    if is_mp4:
+        tail += ["-tag:v", "hvc1", "-movflags", "+faststart"]
+    else:
+        tail += ["-max_muxing_queue_size", "4096"]
+    tail += ["-progress", "pipe:1", "-nostats", dst]
+    head = [FFMPEG, "-hide_banner", "-nostdin", "-y", "-v", "error"]
+    q = str(s.quality)
+
+    if encoder == "hevc_vaapi":
+        fmt = "p010" if ten_bit else "nv12"
+        enc = ["-c:v", "hevc_vaapi", "-rc_mode", "CQP", "-qp", q]
+        hw = head + ["-hwaccel", "vaapi", "-hwaccel_device", s.vaapi_device, "-hwaccel_output_format", "vaapi",
+                     "-i", src, *copy, *enc, *tail]
+        sw = head + ["-vaapi_device", s.vaapi_device, "-i", src, "-vf", f"format={fmt},hwupload", *copy, *enc, *tail]
+        attempts = [hw, sw]
+        if ten_bit:  # older chips (like the DS918+) only encode 8-bit HEVC
+            attempts.append(head + ["-vaapi_device", s.vaapi_device, "-i", src, "-vf", "format=nv12,hwupload",
+                                    *copy, *enc, *tail])
+        return attempts
+    if encoder == "hevc_qsv":
+        fmt = "p010le" if ten_bit else "nv12"
+        enc = ["-c:v", "hevc_qsv", "-global_quality", q, "-preset", "medium"]
+        return [head + ["-init_hw_device", "qsv=hw", "-filter_hw_device", "hw", "-i", src,
+                        "-vf", f"format={fmt},hwupload=extra_hw_frames=64", *copy, *enc, *tail]]
+    crf = str(max(s.quality - 2, 0))
+    enc = ["-c:v", "libx265", "-crf", crf, "-preset", "medium", "-x265-params", "log-level=error"]
+    if ten_bit:
+        enc += ["-pix_fmt", "yuv420p10le"]
+    return [head + ["-i", src, *copy, *enc, *tail]]
+
+
+# ---------------------------------------------------------------- queue
+
+def enqueue(file_ids: list[int]) -> int:
+    added = 0
+    for fid in file_ids:
+        f = db.one("SELECT id, path, size FROM files WHERE id=?", (fid,))
+        if not f:
+            continue
+        if db.one("SELECT id FROM jobs WHERE file_id=? AND status IN ('queued','running')", (fid,)):
+            continue
+        db.execute("INSERT INTO jobs (file_id, path, status, old_size, created_at) VALUES (?,?, 'queued', ?, ?)",
+                   (fid, f["path"], f["size"], db.now()))
+        added += 1
+    _wake.set()
+    return added
+
+
+def cancel(job_id: int) -> None:
+    j = db.one("SELECT status FROM jobs WHERE id=?", (job_id,))
+    if not j:
+        return
+    if j["status"] == "queued":
+        db.execute("UPDATE jobs SET status='cancelled', finished_at=? WHERE id=?", (db.now(), job_id))
+    elif j["status"] == "running":
+        _cancel.add(job_id)
+
+
+def set_paused(paused: bool) -> None:
+    state["paused"] = paused
+    _wake.set()
+
+
+def in_window(s: config.Settings, now: datetime | None = None) -> bool:
+    if not s.schedule_enabled:
+        return True
+    now = now or datetime.now()
+    try:
+        start = datetime.strptime(s.schedule_start, "%H:%M").time()
+        end = datetime.strptime(s.schedule_end, "%H:%M").time()
+    except ValueError:
+        return True
+    t = now.time()
+    return start <= t < end if start < end else (t >= start or t < end)
+
+
+def _blocked(s: config.Settings) -> str | None:
+    if state["paused"]:
+        return "Paused"
+    if not in_window(s):
+        return f"Waiting for schedule ({s.schedule_start}–{s.schedule_end})"
+    if s.pause_when_streaming and plex.configured(s) and plex.active_streams(s) > 0:
+        return "Waiting: someone is watching Plex"
+    return None
+
+
+def _verify(src_info: dict, out_path: str) -> str | None:
+    try:
+        out = probe.probe(out_path)
+    except probe.ProbeError as e:
+        return f"Output can't be read: {e}"
+    if not out["video"] or out["video"][0]["codec"] != "hevc":
+        return "Output has no HEVC video"
+    if abs(out["duration"] - src_info.get("duration", 0)) > max(2.0, src_info.get("duration", 0) * 0.01):
+        return f"Length changed ({src_info.get('duration', 0):.0f}s → {out['duration']:.0f}s)"
+    if len(out["audio"]) != len(src_info.get("audio") or []):
+        return "Audio tracks missing in output"
+    if len(out["subtitles"]) != len(src_info.get("subtitles") or []):
+        return "Subtitle tracks missing in output"
+    return None
+
+
+def _run_ffmpeg(cmd: list[str], job_id: int, duration: float, s: config.Settings) -> tuple[int, str]:
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    stopped = False
+    last_check = 0.0
+    stderr_tail: list[str] = []
+
+    def read_err():
+        for line in proc.stderr:  # type: ignore[union-attr]
+            stderr_tail.append(line.rstrip())
+            del stderr_tail[:-20]
+
+    threading.Thread(target=read_err, daemon=True).start()
+    for line in proc.stdout:  # type: ignore[union-attr]
+        if line.startswith("out_time_us=") and duration:
+            try:
+                pct = min(int(line.split("=")[1]) / 1e6 / duration * 100, 99.9)
+                db.execute("UPDATE jobs SET progress=? WHERE id=?", (round(pct, 1), job_id))
+            except ValueError:
+                pass
+        if job_id in _cancel:
+            proc.send_signal(signal.SIGCONT)
+            proc.terminate()
+            break
+        if time.time() - last_check > 30:  # pause the encode while someone streams
+            last_check = time.time()
+            reason = _blocked(s) if (s.pause_when_streaming or state["paused"]) else None
+            if reason and "schedule" not in reason and not stopped:
+                proc.send_signal(signal.SIGSTOP)
+                stopped = True
+                state["detail"] = reason + " (encode paused)"
+                while _blocked(s) and job_id not in _cancel and "schedule" not in (_blocked(s) or ""):
+                    time.sleep(15)
+                proc.send_signal(signal.SIGCONT)
+                stopped = False
+                state["detail"] = ""
+    proc.wait()
+    return proc.returncode, "\n".join(stderr_tail[-5:])
+
+
+def process(job: dict[str, Any], s: config.Settings) -> None:
+    jid, src = job["id"], job["path"]
+    current = db.one("SELECT path FROM files WHERE id=?", (job["file_id"],))
+    if current and current["path"] != src:  # the file was renamed after it was queued
+        src = current["path"]
+        db.execute("UPDATE jobs SET path=? WHERE id=?", (src, jid))
+    db.execute("UPDATE jobs SET status='running', started_at=?, progress=0, message=NULL WHERE id=?", (db.now(), jid))
+    state.update(job_id=jid, status="running", detail=os.path.basename(src))
+
+    def finish(status: str, message: str = "", new_size: int | None = None):
+        db.execute("UPDATE jobs SET status=?, message=?, new_size=?, finished_at=?, progress=? WHERE id=?",
+                   (status, message, new_size, db.now(), 100 if status == "done" else 0, jid))
+
+    if not os.path.exists(src):
+        return finish("failed", "File no longer exists (renamed or deleted?)")
+    try:
+        info = probe.probe(src)
+    except probe.ProbeError as e:
+        return finish("failed", str(e))
+
+    encoder = choose_encoder(s)
+    db.execute("UPDATE jobs SET encoder=? WHERE id=?", (encoder, jid))
+    config.CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = str(config.CACHE_DIR / f"job-{jid}{output_ext(src)}")
+    err = "ffmpeg failed"
+    ok = False
+    for cmd in build_commands(src, tmp, encoder, s, info):
+        log.info("Encoding %s with %s", src, encoder)
+        code, err = _run_ffmpeg(cmd, jid, info.get("duration") or 0, s)
+        if jid in _cancel:
+            _cancel.discard(jid)
+            _cleanup(tmp)
+            return finish("cancelled")
+        if code == 0:
+            ok = True
+            break
+        log.warning("Attempt failed (%s), trying next method", err.splitlines()[-1:] or code)
+    if not ok:
+        _cleanup(tmp)
+        return finish("failed", err or "ffmpeg failed")
+
+    problem = _verify(info, tmp)
+    if problem:
+        _cleanup(tmp)
+        return finish("failed", "Check failed: " + problem)
+
+    old_size, new_size = os.path.getsize(src), os.path.getsize(tmp)
+    if new_size > old_size * (1 - s.min_savings_percent / 100):
+        _cleanup(tmp)
+        db.execute("UPDATE files SET no_convert=1, savings=0 WHERE id=?", (job["file_id"],))
+        scanner.reanalyze_all()
+        return finish("skipped", f"Only {100 - new_size * 100 / old_size:.0f}% smaller; kept the original", new_size)
+
+    try:
+        final = replace_original(src, tmp, s)
+    except OSError as e:
+        _cleanup(tmp)
+        return finish("failed", f"Couldn't replace the original: {e}")
+
+    st = os.stat(final)
+    db.execute("UPDATE files SET path=? WHERE id=?", (final, job["file_id"]))
+    lib = next((lb for lb in s.libraries if final.startswith(lb.path.rstrip("/") + "/")), None)
+    scanner.scan_file(final, lib.path if lib else os.path.dirname(final), lib.type if lib else "movies",
+                      st.st_size, st.st_mtime)
+    if s.refresh_plex_after_changes and lib and lib.plex_section and plex.configured(s):
+        plex.refresh(lib.plex_section, os.path.dirname(final))
+    if final != src:
+        db.execute("UPDATE jobs SET path=? WHERE id=?", (final, jid))
+    finish("done", f"Saved {_human(old_size - new_size)} ({100 - new_size * 100 / old_size:.0f}%)", new_size)
+
+
+def _human(n: float) -> str:
+    return f"{n / 1e9:.2f} GB" if n >= 1e9 else f"{n / 1e6:.0f} MB" if n >= 1e6 else f"{n / 1e3:.0f} KB"
+
+
+def replace_original(src: str, tmp: str, s: config.Settings) -> str:
+    """Copy the new file next to the original, then swap it in atomically."""
+    folder = os.path.dirname(src)
+    final = os.path.splitext(src)[0] + os.path.splitext(tmp)[1]
+    staging = os.path.join(folder, f".directarr-{os.path.basename(final)}.part")
+    shutil.copyfile(tmp, staging)
+    st = os.stat(src)
+    try:
+        os.chmod(staging, st.st_mode & 0o777)
+        os.chown(staging, st.st_uid, st.st_gid)
+    except OSError:
+        pass  # best effort; not allowed when running as a normal user
+    if s.backup_dir:
+        os.makedirs(s.backup_dir, exist_ok=True)
+        shutil.copy2(src, os.path.join(s.backup_dir, os.path.basename(src)))
+    os.replace(staging, final)
+    if final != src:
+        os.remove(src)
+    _cleanup(tmp)
+    return final
+
+
+def _cleanup(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def worker_loop() -> None:
+    detect_encoders()
+    while True:
+        s = config.load()
+        state["encoder"] = choose_encoder(s)
+        job = db.one("SELECT * FROM jobs WHERE status='queued' ORDER BY id LIMIT 1")
+        if not job:
+            state.update(status="idle", detail="", job_id=None)
+            _wake.wait(60)
+            _wake.clear()
+            continue
+        reason = _blocked(s)
+        if reason:
+            state.update(status="waiting", detail=reason, job_id=None)
+            _wake.wait(60)
+            _wake.clear()
+            continue
+        try:
+            process(job, s)
+        except Exception as e:  # never let one bad file kill the worker
+            log.exception("Job %s crashed", job["id"])
+            db.execute("UPDATE jobs SET status='failed', message=?, finished_at=? WHERE id=?",
+                       (f"Unexpected error: {e}", db.now(), job["id"]))
+        state.update(status="idle", detail="", job_id=None)

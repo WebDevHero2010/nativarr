@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Directarr</title>
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <div class="brand"><img src="/static/icon.svg" alt="" width="26" height="26"> Directarr</div>
+  <nav id="tabs">
+    <button data-tab="overview" class="active">Overview</button>
+    <button data-tab="library">Library</button>
+    <button data-tab="rename">Rename</button>
+    <button data-tab="convert">Convert</button>
+    <button data-tab="settings">Settings</button>
+  </nav>
+  <div id="activity" class="activity"></div>
+</header>
+
+<main>
+  <!-- Overview -->
+  <section id="overview" class="tab active">
+    <div id="setup-hint" class="card hint hidden">
+      <h3>Welcome to Directarr</h3>
+      <p>Add your movie and TV folders in <a href="#" data-goto="settings">Settings</a>, then run a scan. Connecting Plex is optional, but it makes renames much more accurate.</p>
+    </div>
+    <div class="stats" id="stats"></div>
+    <div class="row">
+      <button id="scan-btn" class="primary">Scan library</button>
+      <button id="full-scan-btn">Full rescan</button>
+    </div>
+    <div class="card">
+      <h3>What will cause transcoding on <span id="profile-name">your device</span></h3>
+      <div id="issue-list"></div>
+    </div>
+  </section>
+
+  <!-- Library -->
+  <section id="library" class="tab">
+    <div class="filters">
+      <input id="f-q" type="search" placeholder="Search file names">
+      <select id="f-status">
+        <option value="">All files</option>
+        <option value="transcode">Will transcode</option>
+        <option value="warning">Warnings</option>
+        <option value="ok">Direct play</option>
+        <option value="error">Unreadable</option>
+      </select>
+      <select id="f-sort">
+        <option value="path">Sort: name</option>
+        <option value="size">Sort: size</option>
+        <option value="savings">Sort: space savings</option>
+      </select>
+      <label class="check"><input id="f-cand" type="checkbox"> Only space-saving candidates</label>
+    </div>
+    <div class="row">
+      <button id="queue-selected" class="primary" disabled>Convert selected</button>
+      <span id="lib-count" class="muted"></span>
+    </div>
+    <div class="table-wrap">
+      <table id="file-table">
+        <thead><tr><th><input type="checkbox" id="sel-all"></th><th>File</th><th>Video</th><th>Audio</th><th>Size</th><th>Save</th><th>Status</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div class="row pager"><button id="prev">Previous</button><span id="page"></span><button id="next">Next</button></div>
+  </section>
+
+  <!-- Rename -->
+  <section id="rename" class="tab">
+    <div class="card hint">
+      <p>Directarr suggests Plex-standard names. Nothing is renamed until you approve it, and every rename can be undone. Subtitles and other files with the same name move along with the video.</p>
+    </div>
+    <div class="row">
+      <button id="preview-btn" class="primary">Find files to rename</button>
+      <select id="r-status">
+        <option value="pending">Ready to rename</option>
+        <option value="conflict">Conflicts</option>
+        <option value="unmatched">Couldn't match</option>
+        <option value="applied">Renamed (undo)</option>
+        <option value="error">Errors</option>
+      </select>
+      <button id="apply-btn" disabled>Rename selected</button>
+      <button id="dismiss-btn" disabled>Ignore selected</button>
+    </div>
+    <p id="rename-msg" class="muted"></p>
+    <div class="table-wrap">
+      <table id="rename-table">
+        <thead><tr><th><input type="checkbox" id="rsel-all"></th><th>Current</th><th>New name</th><th>From</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Convert -->
+  <section id="convert" class="tab">
+    <div class="card" id="worker-card"></div>
+    <div class="row">
+      <button id="queue-all" class="primary">Queue all space-saving candidates</button>
+      <button id="pause-btn">Pause</button>
+      <button id="clear-btn">Clear finished</button>
+    </div>
+    <div class="table-wrap">
+      <table id="job-table">
+        <thead><tr><th>File</th><th>Status</th><th>Progress</th><th>Result</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Settings -->
+  <section id="settings" class="tab">
+    <form id="settings-form">
+      <div class="card">
+        <h3>Libraries</h3>
+        <p class="muted">Folders as this container sees them (for example <code>/media/Movies</code>).</p>
+        <div id="libs"></div>
+        <div class="row">
+          <button type="button" id="add-lib">Add folder</button>
+          <button type="button" id="plex-import">Import from Plex</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Device</h3>
+        <label>Playback device <select name="device_profile" id="profile-select"></select></label>
+      </div>
+
+      <div class="card">
+        <h3>Plex (optional)</h3>
+        <label>Plex URL <input name="plex_url" placeholder="http://192.168.1.10:32400"></label>
+        <label>Plex token <input name="plex_token" type="password" autocomplete="off"></label>
+        <p class="muted">How to find your token: <a href="https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/" target="_blank" rel="noopener">Plex support article</a>.</p>
+        <h4>Path mappings</h4>
+        <p class="muted">If Plex sees your media at a different path (for example <code>/volume1/video</code>) than this container does (<code>/media</code>), add a mapping.</p>
+        <div id="maps"></div>
+        <div class="row">
+          <button type="button" id="add-map">Add mapping</button>
+          <button type="button" id="plex-test">Test connection</button>
+          <span id="plex-result" class="muted"></span>
+        </div>
+        <label class="check"><input type="checkbox" name="refresh_plex_after_changes"> Refresh Plex after renames and conversions</label>
+      </div>
+
+      <div class="card">
+        <h3>Converting</h3>
+        <label>Encoder
+          <select name="encoder">
+            <option value="auto">Automatic (best available)</option>
+            <option value="hevc_vaapi">Intel Quick Sync (VAAPI)</option>
+            <option value="hevc_qsv">Intel Quick Sync (QSV)</option>
+            <option value="libx265">Software (x265, slow)</option>
+          </select>
+        </label>
+        <p class="muted" id="enc-available"></p>
+        <label>Quality (lower = better quality, bigger files; 22–26 is typical) <input name="quality" type="number" min="10" max="40"></label>
+        <label>Only consider files larger than (MB) <input name="min_file_size_mb" type="number" min="0"></label>
+        <label>Keep a conversion only if it saves at least (%) <input name="min_savings_percent" type="number" min="0" max="90"></label>
+        <label class="check"><input type="checkbox" name="schedule_enabled"> Only convert during set hours</label>
+        <div class="row">
+          <label>From <input name="schedule_start" type="time"></label>
+          <label>To <input name="schedule_end" type="time"></label>
+        </div>
+        <label class="check"><input type="checkbox" name="pause_when_streaming"> Pause while someone is watching Plex</label>
+        <label>Backup folder for originals (leave empty to replace them) <input name="backup_dir" placeholder="/backup"></label>
+      </div>
+
+      <div class="card">
+        <h3>Scanning and naming</h3>
+        <label>Rescan every (hours, 0 = never) <input name="scan_interval_hours" type="number" min="0"></label>
+        <label class="check"><input type="checkbox" name="include_ids_in_folders"> Add TMDB/TVDB IDs to folder names (helps Plex match)</label>
+        <details>
+          <summary>Name templates</summary>
+          <label>Movie folder <input name="movie_folder_template"></label>
+          <label>Movie file <input name="movie_file_template"></label>
+          <label>Show folder <input name="tv_folder_template"></label>
+          <label>Episode file <input name="tv_file_template"></label>
+        </details>
+      </div>
+      <div class="row sticky"><button class="primary" type="submit">Save settings</button><span id="save-msg" class="muted"></span></div>
+    </form>
+  </section>
+</main>
+
+<dialog id="detail"><form method="dialog"><button class="close">✕</button></form><div id="detail-body"></div></dialog>
+<dialog id="picker">
+  <h3>Choose a folder</h3>
+  <div id="picker-path" class="muted"></div>
+  <ul id="picker-list"></ul>
+  <div class="row">
+    <select id="picker-type"><option value="movies">Movies</option><option value="tv">TV shows</option></select>
+    <button id="picker-ok" class="primary">Use this folder</button>
+    <button id="picker-cancel">Cancel</button>
+  </div>
+</dialog>
+<div id="toast"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

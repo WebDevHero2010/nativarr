@@ -1,0 +1,30 @@
+{
+  "id": "nvidia_shield_2019",
+  "name": "NVIDIA Shield TV / Shield TV Pro (2019)",
+  "notes": "Plex for Android TV. Assumes audio is passed through to a receiver or soundbar. Edit or copy this file to make your own profile.",
+  "containers": ["matroska", "mp4", "mov", "mpegts", "avi"],
+  "legacy_containers": ["avi", "mpegts"],
+  "video": {
+    "codecs": ["h264", "hevc", "vp9", "mpeg2video", "vc1", "mpeg4"],
+    "legacy_codecs": ["mpeg4", "mpeg2video", "vc1", "msmpeg4v3", "wmv3"],
+    "max_width": 4096,
+    "max_height": 2304,
+    "h264_max_bit_depth": 8,
+    "hevc_max_bit_depth": 10
+  },
+  "hdr": {
+    "hdr10": true,
+    "hlg": true,
+    "dolby_vision_profiles": [5, 8],
+    "dolby_vision_base_layer_profiles": [7]
+  },
+  "audio": {
+    "codecs": ["aac", "ac3", "eac3", "dts", "truehd", "flac", "mp3", "opus", "vorbis", "pcm_s16le", "pcm_s24le", "alac", "mp2"]
+  },
+  "subtitles": {
+    "codecs": ["subrip", "mov_text", "hdmv_pgs_subtitle", "dvd_subtitle", "webvtt"],
+    "may_burn_in": ["ass", "ssa"]
+  },
+  "max_bitrate_mbps": 120,
+  "wifi_warning_mbps": 60
+}

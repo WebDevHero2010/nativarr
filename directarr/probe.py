@@ -1,0 +1,126 @@
+"""Run ffprobe and boil its output down to the facts that decide direct play."""
+from __future__ import annotations
+
+import json
+import subprocess
+from typing import Any
+
+FFPROBE = "ffprobe"
+
+
+class ProbeError(Exception):
+    pass
+
+
+def run_ffprobe(path: str, timeout: int = 120) -> dict[str, Any]:
+    cmd = [FFPROBE, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        raise ProbeError("ffprobe timed out") from e
+    if out.returncode != 0:
+        raise ProbeError((out.stderr or "ffprobe failed").strip()[-500:])
+    return json.loads(out.stdout or "{}")
+
+
+def _int(v: Any, default: int = 0) -> int:
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        return default
+
+
+def _fps(rate: str | None) -> float:
+    if not rate or rate in ("0/0",):
+        return 0.0
+    try:
+        num, _, den = rate.partition("/")
+        return float(num) / float(den or 1)
+    except (ValueError, ZeroDivisionError):
+        return 0.0
+
+
+def _bit_depth(s: dict) -> int:
+    if s.get("bits_per_raw_sample"):
+        return _int(s["bits_per_raw_sample"], 8)
+    pix = s.get("pix_fmt") or ""
+    for depth in (12, 10):
+        if f"{depth}le" in pix or f"{depth}be" in pix:
+            return depth
+    return 8
+
+
+def _hdr(s: dict) -> tuple[str | None, int | None]:
+    dv_profile = None
+    for sd in s.get("side_data_list") or []:
+        if "DOVI" in (sd.get("side_data_type") or "") or "dv_profile" in sd:
+            dv_profile = _int(sd.get("dv_profile"), 0) or None
+    trc = s.get("color_transfer")
+    if dv_profile:
+        return "dolby_vision", dv_profile
+    if trc == "smpte2084":
+        return "hdr10", None
+    if trc == "arib-std-b67":
+        return "hlg", None
+    return None, None
+
+
+def _lang(s: dict) -> str:
+    return (s.get("tags") or {}).get("language", "und")
+
+
+def normalize(raw: dict[str, Any]) -> dict[str, Any]:
+    fmt = raw.get("format") or {}
+    streams = raw.get("streams") or []
+    video, audio, subs = [], [], []
+    for s in streams:
+        kind = s.get("codec_type")
+        disp = s.get("disposition") or {}
+        if kind == "video":
+            if disp.get("attached_pic"):
+                continue  # cover art, not a real video track
+            hdr, dv = _hdr(s)
+            video.append({
+                "codec": s.get("codec_name"),
+                "profile": s.get("profile"),
+                "width": _int(s.get("width")),
+                "height": _int(s.get("height")),
+                "bit_depth": _bit_depth(s),
+                "pix_fmt": s.get("pix_fmt"),
+                "fps": round(_fps(s.get("avg_frame_rate") or s.get("r_frame_rate")), 3),
+                "bitrate": _int(s.get("bit_rate")) or _int((s.get("tags") or {}).get("BPS")),
+                "hdr": hdr,
+                "dv_profile": dv,
+            })
+        elif kind == "audio":
+            audio.append({
+                "codec": s.get("codec_name"),
+                "profile": s.get("profile"),
+                "channels": _int(s.get("channels")),
+                "language": _lang(s),
+                "bitrate": _int(s.get("bit_rate")) or _int((s.get("tags") or {}).get("BPS")),
+                "default": bool(disp.get("default")),
+                "title": (s.get("tags") or {}).get("title"),
+            })
+        elif kind == "subtitle":
+            subs.append({
+                "codec": s.get("codec_name"),
+                "language": _lang(s),
+                "forced": bool(disp.get("forced")),
+                "default": bool(disp.get("default")),
+                "title": (s.get("tags") or {}).get("title"),
+            })
+    return {
+        "container": fmt.get("format_name", ""),
+        "duration": float(fmt.get("duration") or 0),
+        "size": _int(fmt.get("size")),
+        "bitrate": _int(fmt.get("bit_rate")),
+        "video": video,
+        "audio": audio,
+        "subtitles": subs,
+        "attachments": sum(1 for s in streams if s.get("codec_type") == "attachment"),
+    }
+
+
+def probe(path: str) -> dict[str, Any]:
+    return normalize(run_ffprobe(path))

@@ -1,0 +1,101 @@
+"""Settings, stored as JSON in the config folder and editable from the web UI."""
+from __future__ import annotations
+
+import json
+import os
+import threading
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+CONFIG_DIR = Path(os.environ.get("DIRECTARR_CONFIG_DIR", "/config"))
+CACHE_DIR = Path(os.environ.get("DIRECTARR_CACHE_DIR", "/cache"))
+SETTINGS_FILE = CONFIG_DIR / "settings.json"
+
+
+class Library(BaseModel):
+    path: str
+    type: Literal["movies", "tv"] = "movies"
+    plex_section: str | None = None  # Plex section key, filled in by "Import from Plex"
+
+
+class PathMapping(BaseModel):
+    plex: str  # path as Plex sees it, e.g. /volume1/video
+    local: str  # same folder as Directarr sees it, e.g. /media
+
+
+class Settings(BaseModel):
+    libraries: list[Library] = Field(default_factory=list)
+    device_profile: str = "nvidia_shield_2019"
+
+    # Plex (optional, but recommended)
+    plex_url: str = ""
+    plex_token: str = ""
+    path_mappings: list[PathMapping] = Field(default_factory=list)
+    refresh_plex_after_changes: bool = True
+
+    # Scanning
+    scan_interval_hours: int = 12
+    scan_threads: int = 2
+
+    # Space-saving candidates
+    min_file_size_mb: int = 700
+    min_savings_percent: int = 20
+
+    # Conversion
+    encoder: Literal["auto", "hevc_vaapi", "hevc_qsv", "libx265"] = "auto"
+    quality: int = 24  # VAAPI/QSV quantizer; libx265 uses quality - 2 as CRF
+    vaapi_device: str = "/dev/dri/renderD128"
+    schedule_enabled: bool = True
+    schedule_start: str = "01:00"
+    schedule_end: str = "07:00"
+    pause_when_streaming: bool = True
+    backup_dir: str = ""  # empty = originals are replaced, not kept
+
+    # Renaming
+    movie_folder_template: str = "{title} ({year}){ids}"
+    movie_file_template: str = "{title} ({year}){edition}"
+    tv_folder_template: str = "{show} ({year}){ids}"
+    tv_file_template: str = "{show} ({year}) - s{season:02}e{episode:02}{episode_title}"
+    include_ids_in_folders: bool = True
+
+
+_lock = threading.Lock()
+_settings: Settings | None = None
+
+
+def load() -> Settings:
+    global _settings
+    with _lock:
+        if _settings is None:
+            if SETTINGS_FILE.exists():
+                _settings = Settings.model_validate_json(SETTINGS_FILE.read_text())
+            else:
+                _settings = Settings()
+                # First run: optionally start with a library from the environment.
+                default = os.environ.get("DIRECTARR_DEFAULT_LIBRARY")
+                if default:
+                    _settings.libraries.append(Library(path=default))
+        return _settings
+
+
+def save(new: Settings) -> Settings:
+    global _settings
+    with _lock:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = SETTINGS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(new.model_dump(), indent=2))
+        tmp.replace(SETTINGS_FILE)
+        _settings = new
+        return new
+
+
+def map_plex_path(path: str, settings: Settings | None = None) -> str:
+    """Translate a path as Plex reports it into the path inside this container."""
+    s = settings or load()
+    for m in sorted(s.path_mappings, key=lambda m: len(m.plex), reverse=True):
+        prefix = m.plex.rstrip("/")
+        if path == prefix or path.startswith(prefix + "/"):
+            return m.local.rstrip("/") + path[len(prefix):]
+    return path
