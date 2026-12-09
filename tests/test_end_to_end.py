@@ -84,3 +84,17 @@ def test_schedule_window():
     s2 = config.Settings(schedule_enabled=True, schedule_start="01:00", schedule_end="07:00")
     assert converter.in_window(s2, datetime(2026, 1, 1, 3, 0))
     assert not converter.in_window(s2, datetime(2026, 1, 1, 8, 0))
+
+
+def test_stopping_while_listing_keeps_known_files(env, monkeypatch):
+    from directarr import db, scanner
+    setup_library(env, {"A (2001)/A (2001).mkv": {}, "B (2002)/B (2002).mkv": {}})
+    scanner.run_scan()
+    assert db.one("SELECT COUNT(*) n FROM files")["n"] == 2
+
+    def stopped(*a, **k):
+        raise scanner.ScanStopped()
+    monkeypatch.setattr(scanner, "walk_library", stopped)
+    scanner.run_scan()
+    assert db.one("SELECT COUNT(*) n FROM files")["n"] == 2  # an incomplete listing must not delete anything
+    assert scanner.state["last_result"]["stopped"] and not scanner.state["running"]

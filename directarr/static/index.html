@@ -18,6 +18,7 @@
     <button data-tab="settings">Settings</button>
   </nav>
   <div id="activity" class="activity"></div>
+  <div id="topbar" class="topbar hidden"><div></div></div>
 </header>
 
 <main>
@@ -26,6 +27,33 @@
     <div id="setup-hint" class="card hint hidden">
       <h3>Welcome to Directarr</h3>
       <p>Add your movie and TV folders in <a href="#" data-goto="settings">Settings</a>, then run a scan. Connecting Plex is optional, but it makes renames much more accurate.</p>
+    </div>
+    <div id="scan-card" class="card scan-card hidden">
+      <div class="scan-head">
+        <h3 id="scan-title">Scanning your library</h3>
+        <button id="scan-stop" class="small">Stop scan</button>
+      </div>
+      <ol class="steps">
+        <li data-step="listing">Finding files</li>
+        <li data-step="checking">Checking each file</li>
+        <li data-step="finishing">Updating results</li>
+      </ol>
+      <div class="bigbar"><div id="scan-fill"></div></div>
+      <div class="scan-nums">
+        <span id="scan-pct" class="pct"></span>
+        <span id="scan-count"></span>
+      </div>
+      <div class="scan-meta">
+        <div><span class="muted">Speed</span><b id="scan-rate">—</b></div>
+        <div><span class="muted">Time left</span><b id="scan-eta">—</b></div>
+        <div><span class="muted">Running for</span><b id="scan-elapsed">—</b></div>
+      </div>
+      <div class="scan-current muted" id="scan-current"></div>
+      <p class="muted small-note">You can leave this page or close the browser. The scan keeps running on the NAS, and results appear as files are checked.</p>
+    </div>
+    <div id="scan-done" class="card scan-done hidden">
+      <span id="scan-done-text"></span>
+      <button id="scan-done-close" class="small">Dismiss</button>
     </div>
     <div class="stats" id="stats"></div>
     <div class="row">

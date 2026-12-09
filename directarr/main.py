@@ -7,6 +7,7 @@ import logging
 import os
 import secrets
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -70,7 +71,7 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 @app.get("/api/status")
 def status():
     s = config.load()
-    return {"version": __version__, "scan": scanner.state, "worker": converter.state,
+    return {"version": __version__, "now": time.time(), "scan": scanner.state, "worker": converter.state,
             "libraries": len(s.libraries), "plex": plex.configured(s),
             "profile": profiles.get(s.device_profile).get("name")}
 
@@ -151,6 +152,11 @@ def scan(full: bool = False):
     if not config.load().libraries:
         raise HTTPException(400, "Add a library folder in Settings first")
     return {"started": scanner.start_scan(full)}
+
+
+@app.post("/api/scan/stop")
+def scan_stop():
+    return {"stopping": scanner.stop_scan()}
 
 
 # ---------------------------------------------------------------- settings

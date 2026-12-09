@@ -31,25 +31,119 @@ function show(tab) {
 $$("#tabs button").forEach((b) => b.addEventListener("click", () => show(b.dataset.tab)));
 document.addEventListener("click", (e) => { const g = e.target.closest("[data-goto]"); if (g) { e.preventDefault(); show(g.dataset.goto); } });
 
-// ------------------------------------------------------------------ status bar
-let lastScanRunning = false;
+// ------------------------------------------------------------------ status & scan progress
+const num = (n) => Number(n || 0).toLocaleString();
+function duration(sec) {
+  sec = Math.max(0, Math.round(sec));
+  if (sec < 60) return `${sec} sec`;
+  const m = Math.round(sec / 60);
+  if (m < 60) return `${m} min`;
+  const h = Math.floor(m / 60), r = m % 60;
+  return r ? `${h} h ${r} min` : `${h} h`;
+}
+let lastScanRunning = false, lastSummaryAt = 0, pollTimer;
+const PHASES = ["listing", "checking", "finishing"];
+
+function renderScan(sc, now) {
+  const card = $("#scan-card"), bar = $("#topbar");
+  card.classList.toggle("hidden", !sc.running);
+  bar.classList.toggle("hidden", !sc.running);
+  $("#scan-btn").disabled = $("#full-scan-btn").disabled = sc.running;
+  if (!sc.running) return "";
+
+  const phase = sc.phase || "listing";
+  $$(".steps li").forEach((li) => {
+    const i = PHASES.indexOf(li.dataset.step), cur = PHASES.indexOf(phase);
+    li.classList.toggle("active", i === cur);
+    li.classList.toggle("done", i < cur);
+  });
+  const fill = $("#scan-fill"), bigbar = fill.parentElement;
+  const determinate = phase === "checking" && sc.total > 0;
+  const pct = determinate ? Math.min(100, (sc.done / sc.total) * 100) : 0;
+  bigbar.classList.toggle("indeterminate", !determinate);
+  bar.classList.toggle("indeterminate", !determinate);
+  fill.style.width = determinate ? pct.toFixed(1) + "%" : "";
+  $("#topbar > div").style.width = determinate ? pct.toFixed(1) + "%" : "";
+
+  const elapsed = now - (sc.started_at || now);
+  $("#scan-elapsed").textContent = duration(elapsed);
+  $("#scan-stop").disabled = !!sc.stopping;
+  $("#scan-stop").textContent = sc.stopping ? "Stopping…" : "Stop scan";
+
+  let label;
+  if (phase === "listing") {
+    $("#scan-title").textContent = sc.stopping ? "Stopping scan…" : "Finding your video files";
+    $("#scan-pct").textContent = num(sc.found);
+    $("#scan-count").textContent = "video files found so far";
+    $("#scan-rate").textContent = "—"; $("#scan-eta").textContent = "Working it out…";
+    $("#scan-current").textContent = sc.current ? "📁 " + sc.current : "";
+    label = `Finding files · ${num(sc.found)}`;
+  } else if (phase === "checking") {
+    $("#scan-title").textContent = sc.stopping ? "Stopping scan…" : "Checking each file";
+    $("#scan-pct").textContent = sc.total ? Math.floor(pct) + "%" : "100%";
+    $("#scan-count").textContent = sc.total
+      ? `${num(sc.done)} of ${num(sc.total)} new or changed files checked` + (sc.found > sc.total ? ` · ${num(sc.found - sc.total)} unchanged, skipped` : "")
+      : "Everything is up to date";
+    const secs = now - (sc.phase_started_at || now);
+    const rate = secs > 5 && sc.done ? sc.done / secs : 0;
+    $("#scan-rate").textContent = rate ? (rate >= 1 ? `${rate.toFixed(1)} files/sec` : `${Math.round(rate * 60)} files/min`) : "Measuring…";
+    $("#scan-eta").textContent = rate ? "About " + duration((sc.total - sc.done) / rate) : "Measuring…";
+    $("#scan-current").textContent = sc.current ? "🎬 " + sc.current : "";
+    label = `Scanning ${Math.floor(pct)}%`;
+  } else {
+    $("#scan-title").textContent = "Almost done";
+    $("#scan-pct").textContent = "";
+    $("#scan-count").textContent = "Updating the report…";
+    $("#scan-eta").textContent = "Under a minute"; $("#scan-current").textContent = "";
+    label = "Finishing scan";
+  }
+  return label;
+}
+
+function renderScanDone(sc, now) {
+  const r = sc.last_result, box = $("#scan-done");
+  const recent = sc.finished_at && now - sc.finished_at < 3600;
+  if (!r || !recent || sc.running || box.dataset.dismissed === String(sc.finished_at)) { box.classList.add("hidden"); return; }
+  box.dataset.finished = String(sc.finished_at);
+  const parts = [r.stopped ? `Scan stopped after checking ${num(r.checked)} of ${num(r.to_check)} files.` : `Scan finished in ${duration(r.seconds)}: checked ${num(r.checked)} new or changed file${r.checked === 1 ? "" : "s"}.`];
+  if (r.removed) parts.push(`${num(r.removed)} deleted file${r.removed === 1 ? "" : "s"} removed from the list.`);
+  if (r.unreadable) parts.push(`${num(r.unreadable)} file${r.unreadable === 1 ? "" : "s"} couldn't be read.`);
+  if (r.stopped) parts.push("Scan again to pick up where it left off.");
+  $("#scan-done-text").textContent = parts.join(" ");
+  box.classList.remove("hidden");
+}
+
 async function pollStatus() {
+  clearTimeout(pollTimer);
+  let scanning = false;
   try {
     const s = await api("/api/status");
+    const now = s.now || Date.now() / 1000;
+    scanning = s.scan.running;
     const parts = [];
-    if (s.scan.running) parts.push(`Scanning ${s.scan.done}/${s.scan.total || "…"}`);
+    const scanLabel = renderScan(s.scan, now);
+    renderScanDone(s.scan, now);
     if (s.worker.status === "running") parts.push("Converting " + (s.worker.detail || ""));
-    else if (s.worker.status === "waiting") parts.push(s.worker.detail);
+    else if (s.worker.status === "waiting" && s.worker.detail) parts.push(s.worker.detail);
     if (s.scan.last_error) parts.push("⚠ " + s.scan.last_error);
-    $("#activity").textContent = parts.join(" · ");
+    $("#activity").innerHTML = (scanLabel ? `<span class="live"><span class="dot"></span>${esc(scanLabel)}</span>` : "")
+      + (parts.length ? `<span class="muted">${scanLabel ? " · " : ""}${esc(parts.join(" · "))}</span>` : "");
     $("#profile-name").textContent = s.profile;
     $("#setup-hint").classList.toggle("hidden", s.libraries > 0);
-    if (lastScanRunning && !s.scan.running && current === "overview") loadOverview();
-    lastScanRunning = s.scan.running;
+    // Refresh the overview numbers while a scan runs, and once when it ends.
+    if (current === "overview" && ((lastScanRunning && !scanning) || (scanning && Date.now() - lastSummaryAt > 10000))) {
+      lastSummaryAt = Date.now(); loadOverview();
+    }
+    lastScanRunning = scanning;
     if (current === "convert") renderWorker(s.worker);
   } catch (e) { $("#activity").textContent = "Can't reach Directarr"; }
+  pollTimer = setTimeout(pollStatus, scanning ? 1500 : 4000);
 }
-setInterval(pollStatus, 3000);
+$("#scan-stop").addEventListener("click", () => run(async () => {
+  if (!confirm("Stop the scan? Files checked so far are kept, and the next scan picks up the rest.")) return;
+  await api("/api/scan/stop", { method: "POST" }); pollStatus();
+}));
+$("#scan-done-close").addEventListener("click", () => { const b = $("#scan-done"); b.dataset.dismissed = b.dataset.finished; b.classList.add("hidden"); });
 
 // ------------------------------------------------------------------ overview
 async function loadOverview() {
