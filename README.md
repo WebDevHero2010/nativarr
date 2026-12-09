@@ -120,6 +120,10 @@ pytest
 
 The end-to-end tests make tiny real video files with ffmpeg, so ffmpeg must be installed.
 
+## Credits
+
+Created and maintained by [@WebDevHero2010](https://github.com/WebDevHero2010).
+
 ## License
 
 [MIT](LICENSE)
