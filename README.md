@@ -52,7 +52,7 @@ You'll need DSM 7.2 or later with **Container Manager** installed.
    ```yaml
    services:
      directarr:
-       image: ghcr.io/OWNER/directarr:latest
+       image: ghcr.io/webdevhero2010/directarr:latest
        container_name: directarr
        restart: unless-stopped
        ports:
@@ -69,7 +69,7 @@ You'll need DSM 7.2 or later with **Container Manager** installed.
          - /volume1/video:/media
    ```
 
-   Change `/volume1/video` to the shared folder that holds your movies and TV shows, and replace `OWNER` with the GitHub account that publishes the image.
+   Change `/volume1/video` to the shared folder that holds your movies and TV shows.
 4. **Open Directarr** at `http://YOUR-NAS-IP:8484`.
 5. **Settings → Libraries:** click **Add folder** and pick your movies folder (for example `/media/Movies`) and TV folder (`/media/TV Shows`). Choose the right type for each and save.
 6. **Optional, recommended: connect Plex.** Enter `http://YOUR-NAS-IP:32400` and your [Plex token](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/). Plex on Synology sees your files at `/volume1/video/...` while Directarr sees `/media/...`, so add a path mapping from `/volume1/video` to `/media`. Click **Test connection**, then **Import from Plex** to link each library to its Plex section.

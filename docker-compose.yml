@@ -2,7 +2,7 @@
 # Change the paths on the left of each ":" to match your shares.
 services:
   directarr:
-    image: ghcr.io/OWNER/directarr:latest   # or comment this out and uncomment "build" to build it yourself
+    image: ghcr.io/webdevhero2010/directarr:latest   # or comment this out and uncomment "build" to build it yourself
     # build: .
     container_name: directarr
     restart: unless-stopped
