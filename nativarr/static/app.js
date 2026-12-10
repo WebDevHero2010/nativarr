@@ -129,6 +129,7 @@ async function pollStatus() {
     $("#activity").innerHTML = (scanLabel ? `<span class="live"><span class="dot"></span>${esc(scanLabel)}</span>` : "")
       + (parts.length ? `<span class="muted">${scanLabel ? " · " : ""}${esc(parts.join(" · "))}</span>` : "");
     $("#profile-name").textContent = s.profile;
+    $("#version").textContent = "Nativarr " + s.version;
     $("#setup-hint").classList.toggle("hidden", s.libraries > 0);
     // Refresh the overview numbers while a scan runs, and once when it ends.
     if (current === "overview" && ((lastScanRunning && !scanning) || (scanning && Date.now() - lastSummaryAt > 10000))) {
