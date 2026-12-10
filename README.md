@@ -84,6 +84,17 @@ You'll need DSM 7.2 or later with **Container Manager** installed.
 
 **Quick Sync check:** the Convert page shows the encoders that work. If it only lists `libx265`, the container can't reach the GPU. Make sure the `devices` lines are in the compose file. If the problem remains, run `ls -l /dev/dri` over SSH and confirm that `renderD128` exists. Nativarr adds itself to that device's group automatically.
 
+## Updating
+
+Nativarr shows its version next to its name, and changes it to **Update available** when a newer version is published. To update on Synology:
+
+1. In Container Manager, open **Project → nativarr** and click **Stop**.
+2. Click **Action → Clean**. This removes the old container only; your settings and scan results stay in `/config`.
+3. On the **Image** tab, select `ghcr.io/webdevhero2010/nativarr:latest` and click **Delete**.
+4. Back on the project, click **Build**, then **Start**. The newest image is downloaded.
+
+Other Docker hosts: `docker compose pull && docker compose up -d`.
+
 ## Upgrading from Directarr
 
 This project was called **Directarr** before version 0.3.0. To upgrade, change the image line in your compose file to `ghcr.io/webdevhero2010/nativarr:latest` and start the project again. Your existing `/config` folder works as it is: settings, scan results and posters carry over, and old `DIRECTARR_` environment variables are still read. You can rename the host folders to `nativarr` too, but you don't need to.

@@ -16,7 +16,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import (__version__, analyze, config, converter, db, headers, playback, plex, posters, profiles, renamer,
-               scanner, testclip)
+               scanner, testclip, updates)
 
 logging.basicConfig(level=os.environ.get("NATIVARR_LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -52,6 +52,7 @@ def startup() -> None:
     threading.Thread(target=converter.worker_loop, daemon=True, name="convert").start()
     threading.Thread(target=scanner.scheduler_loop, daemon=True, name="scheduler").start()
     threading.Thread(target=playback.loop, daemon=True, name="playback").start()
+    threading.Thread(target=updates.loop, daemon=True, name="updates").start()
     log.info("Nativarr %s started. Config: %s", __version__, config.CONFIG_DIR)
 
 
@@ -78,7 +79,7 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 def status():
     s = config.load()
     return {"version": __version__, "now": time.time(), "scan": scanner.state, "worker": converter.state,
-            "deep": headers.bulk, "playback": playback.state,
+            "deep": headers.bulk, "playback": playback.state, "update": updates.state,
             "libraries": len(s.libraries), "plex": plex.configured(s),
             "profile": profiles.get(s.device_profile).get("name")}
 
@@ -243,6 +244,11 @@ def playback_history(limit: int = 100, transcodes_only: bool = False):
     rows = db.rows(f"SELECT e.*, f.status AS current_status FROM playback_events e "
                    f"LEFT JOIN files f ON f.id = e.file_id {where} ORDER BY e.at DESC LIMIT ?", (min(limit, 500),))
     return {"events": rows, "watching": playback.state}
+
+
+@app.post("/api/updates/check")
+def check_updates():
+    return updates.check()
 
 
 @app.post("/api/scan")

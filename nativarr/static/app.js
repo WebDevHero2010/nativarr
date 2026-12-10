@@ -130,6 +130,11 @@ async function pollStatus() {
       + (parts.length ? `<span class="muted">${scanLabel ? " · " : ""}${esc(parts.join(" · "))}</span>` : "");
     $("#profile-name").textContent = s.profile;
     $("#version").textContent = "Nativarr " + s.version;
+    const u = s.update || {}, badge = $("#ver-badge");
+    badge.classList.toggle("update", !!u.available);
+    badge.textContent = u.available ? `Update available: v${u.latest}` : `v${s.version}`;
+    badge.href = u.available ? `${u.url}#updating` : u.url;
+    badge.title = u.available ? `You have v${s.version}. Click for how to update.` : (u.checked_at ? "You have the latest version" : "Nativarr version");
     $("#setup-hint").classList.toggle("hidden", s.libraries > 0);
     // Refresh the overview numbers while a scan runs, and once when it ends.
     if (current === "overview" && ((lastScanRunning && !scanning) || (scanning && Date.now() - lastSummaryAt > 10000))) {
@@ -409,7 +414,7 @@ function jobResult(j) {
     return `<div>${gb(j.old_size)} → ${gb(j.new_size)}</div><div class="muted" style="font-size:12px">${msg}</div>`;
   }
   if (j.status === "running") {
-    if (msg.startsWith("Paused")) return `<span class="pill warning">Paused</span> <span class="muted" style="font-size:12px">${msg.replace(/^Paused: /, "")}</span>`;
+    if (msg.startsWith("Paused")) return `<span class="muted" style="font-size:12px">${msg}</span>`;
     return `<div>${j.old_size ? gb(j.old_size) : ""}</div>${msg ? `<div class="muted" style="font-size:12px">${msg}</div>` : ""}`;
   }
   if (j.status === "queued") return j.old_size ? `<span class="muted">${gb(j.old_size)}</span>` : "";
@@ -422,7 +427,7 @@ async function loadJobs(quiet) {
     const jobs = await api("/api/jobs");
     $("#job-table tbody").innerHTML = jobs.map((j) => `<tr>
       <td class="name"><div class="f">${esc(j.path.split("/").pop())}</div><div class="d">${j.kind === "repair" ? "Repair (no re-encode)" : "Convert to HEVC"}</div></td>
-      <td><span class="pill ${j.status}">${j.status}</span></td>
+      <td>${(j.status === "running" && (j.message || "").startsWith("Paused")) ? `<span class="pill warning">paused</span>` : `<span class="pill ${j.status}">${j.status}</span>`}</td>
       <td>${j.status === "running" ? `<div class="bar"><div style="width:${j.progress}%"></div></div><span class="muted">${j.progress.toFixed(0)}%</span>` : ""}</td>
       <td>${jobResult(j)}</td>
       <td>${j.status === "queued" || j.status === "running" ? `<button class="small cancel" data-id="${j.id}">Cancel</button>` : ""}</td></tr>`).join("")

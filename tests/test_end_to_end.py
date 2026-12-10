@@ -150,3 +150,27 @@ def test_progress_updates_while_converting(env, monkeypatch):
     middle = [p for p in seen if 1 < p < 99]
     assert middle, f"progress never moved between 1% and 99%: {seen}"
     assert seen == sorted(seen)  # only goes up
+
+
+def test_pause_and_resume(env, monkeypatch):
+    import threading
+    import time
+    from nativarr import config, converter, db, scanner
+    setup_library(env, {"Pause (2019)/Pause (2019).mkv": {"seconds": 20, "size": "640x360"}})
+    scanner.run_scan()
+    converter.enqueue([db.one("SELECT id FROM files")["id"]])
+    job = db.one("SELECT * FROM jobs")
+    converter.state["encoders_available"] = ["libx265"]
+    t = threading.Thread(target=converter.process, args=(job, config.load()))
+    t.start()
+    time.sleep(1.5)
+    converter.set_paused(True)
+    time.sleep(1.5)
+    msg = db.one("SELECT message FROM jobs")["message"] or ""
+    assert msg.startswith("Paused by you"), msg
+    p1 = db.one("SELECT progress FROM jobs")["progress"]
+    time.sleep(1.5)
+    assert db.one("SELECT progress FROM jobs")["progress"] == p1  # frozen while paused
+    converter.set_paused(False)
+    t.join(120)
+    assert db.one("SELECT status FROM jobs")["status"] == "done"

@@ -9,7 +9,8 @@
 </head>
 <body>
 <header>
-  <div class="brand"><img src="/static/icon.svg" alt="" width="26" height="26"> Nativarr</div>
+  <div class="brand"><img src="/static/icon.svg" alt="" width="26" height="26"> Nativarr
+    <a id="ver-badge" class="ver" href="https://github.com/WebDevHero2010/nativarr" target="_blank" rel="noopener"></a></div>
   <nav id="tabs">
     <button data-tab="overview" class="active">Overview</button>
     <button data-tab="library">Library</button>
@@ -228,6 +229,7 @@
 
       <div class="card">
         <h3>Scanning and naming</h3>
+        <label class="check"><input type="checkbox" name="check_for_updates"> Check GitHub for new versions (reads one small public file, a few times a day)</label>
         <label>Rescan every (hours, 0 = never) <input name="scan_interval_hours" type="number" min="0"></label>
         <label>Files to check at once (higher is faster; 4–6 suits most NAS models, applies to the next scan) <input name="scan_threads" type="number" min="1" max="16"></label>
         <label class="check"><input type="checkbox" name="include_ids_in_folders"> Add TMDB/TVDB IDs to folder names (helps Plex match)</label>

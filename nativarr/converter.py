@@ -201,6 +201,7 @@ def cancel(job_id: int) -> None:
         db.execute("UPDATE jobs SET status='cancelled', finished_at=? WHERE id=?", (db.now(), job_id))
     elif j["status"] == "running":
         _cancel.add(job_id)
+        _wake.set()
 
 
 def set_paused(paused: bool) -> None:
@@ -290,10 +291,36 @@ def progress_from(report: dict[str, str], duration: float, fps: float) -> tuple[
     return pct, speed
 
 
+def _pause_note(reason: str) -> str:
+    if reason == "Paused":
+        return "Paused by you. Click Resume to continue."
+    return "Paused while someone watches Plex. Continues by itself when playback stops."
+
+
+def _hold(proc: subprocess.Popen, job_id: int, s: config.Settings) -> None:
+    """Freeze ffmpeg until the pause ends (Resume clicked, playback stopped) or the job is cancelled."""
+    proc.send_signal(signal.SIGSTOP)
+    note = None
+    try:
+        while job_id not in _cancel:
+            reason = _blocked(s)
+            if not reason or "schedule" in reason:
+                break
+            if _pause_note(reason) != note:
+                note = _pause_note(reason)
+                state["detail"] = note
+                db.execute("UPDATE jobs SET message=? WHERE id=?", (note, job_id))
+            _wake.wait(5 if reason == "Paused" else 15)  # Resume and Cancel wake this up at once
+            _wake.clear()
+    finally:
+        proc.send_signal(signal.SIGCONT)
+        state["detail"] = ""
+        db.execute("UPDATE jobs SET message=NULL WHERE id=?", (job_id,))
+
+
 def _run_ffmpeg(cmd: list[str], job_id: int, duration: float, s: config.Settings,
                 fps: float = 0.0) -> tuple[int, str]:
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    stopped = False
     last_check = 0.0
     stderr_tail: list[str] = []
 
@@ -326,21 +353,12 @@ def _run_ffmpeg(cmd: list[str], job_id: int, duration: float, s: config.Settings
             proc.send_signal(signal.SIGCONT)
             proc.terminate()
             break
-        if time.time() - last_check > 30:  # pause the encode while someone streams
-            last_check = time.time()
-            reason = _blocked(s) if (s.pause_when_streaming or state["paused"]) else None
-            if reason and "schedule" not in reason and not stopped:
-                proc.send_signal(signal.SIGSTOP)
-                stopped = True
-                state["detail"] = reason + " (encode paused)"
-                db.execute("UPDATE jobs SET message=? WHERE id=?",
-                           (f"Paused: {reason.replace('Waiting: ', '')}. Continues by itself afterwards.", job_id))
-                while _blocked(s) and job_id not in _cancel and "schedule" not in (_blocked(s) or ""):
-                    time.sleep(15)
-                proc.send_signal(signal.SIGCONT)
-                stopped = False
-                state["detail"] = ""
-                db.execute("UPDATE jobs SET message=NULL WHERE id=?", (job_id,))
+        now = time.time()
+        if state["paused"] or now - last_check > 30:  # manual pause right away; Plex checked every 30 s
+            last_check = now
+            reason = "Paused" if state["paused"] else (_blocked(s) if s.pause_when_streaming else None)
+            if reason and "schedule" not in reason:
+                _hold(proc, job_id, s)
     proc.wait()
     return proc.returncode, "\n".join(stderr_tail[-5:])
 
