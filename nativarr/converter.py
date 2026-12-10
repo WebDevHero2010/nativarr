@@ -19,6 +19,7 @@ log = logging.getLogger("nativarr.convert")
 FFMPEG = os.environ.get("NATIVARR_FFMPEG", "ffmpeg")
 MP4_EXTS = {".mp4", ".m4v", ".mov"}
 KEEP_EXTS = MP4_EXTS | {".mkv"}
+PROGRESS_EVERY = 2.0  # seconds between progress updates in the database
 # Fastest first when "Automatic" is chosen.
 ENCODER_ORDER = ["hevc_nvenc", "hevc_vaapi", "hevc_qsv", "libx265"]
 ENCODER_NAMES = {"hevc_nvenc": "NVIDIA NVENC", "hevc_vaapi": "VAAPI", "hevc_qsv": "Intel Quick Sync (QSV)",
@@ -247,7 +248,50 @@ def _verify(src_info: dict, out_path: str) -> str | None:
     return None
 
 
-def _run_ffmpeg(cmd: list[str], job_id: int, duration: float, s: config.Settings) -> tuple[int, str]:
+def _seconds(value: str) -> float | None:
+    """Parse ffmpeg times: '1234567' microseconds or 'HH:MM:SS.ffffff'."""
+    value = (value or "").strip()
+    if not value or value.startswith(("N/A", "-")):
+        return None
+    if ":" in value:
+        try:
+            h, m, sec = value.split(":")
+            return int(h) * 3600 + int(m) * 60 + float(sec)
+        except ValueError:
+            return None
+    try:
+        return int(value) / 1e6
+    except ValueError:
+        return None
+
+
+def progress_from(report: dict[str, str], duration: float, fps: float) -> tuple[float | None, float | None]:
+    """Percent done and speed from one ffmpeg -progress block. Counting encoded video frames is the most
+    reliable (copied audio can run ahead of the video, and some builds report the time as N/A)."""
+    pct = None
+    try:
+        frame = int(report.get("frame", "0") or 0)
+    except ValueError:
+        frame = 0
+    if frame > 0 and fps > 0 and duration > 0:
+        pct = frame / (duration * fps) * 100
+    else:
+        t = _seconds(report.get("out_time_us", "")) or _seconds(report.get("out_time", ""))
+        if t is not None and duration > 0:
+            pct = t / duration * 100
+    speed = None
+    raw = (report.get("speed") or "").strip().rstrip("x")
+    try:
+        speed = float(raw) if raw and raw != "N/A" else None
+    except ValueError:
+        speed = None
+    if pct is not None:
+        pct = max(0.0, min(pct, 99.9))
+    return pct, speed
+
+
+def _run_ffmpeg(cmd: list[str], job_id: int, duration: float, s: config.Settings,
+                fps: float = 0.0) -> tuple[int, str]:
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     stopped = False
     last_check = 0.0
@@ -259,13 +303,23 @@ def _run_ffmpeg(cmd: list[str], job_id: int, duration: float, s: config.Settings
             del stderr_tail[:-20]
 
     threading.Thread(target=read_err, daemon=True).start()
+    report: dict[str, str] = {}
+    last_write = 0.0
     for line in proc.stdout:  # type: ignore[union-attr]
-        if line.startswith("out_time_us=") and duration:
-            try:
-                pct = min(int(line.split("=")[1]) / 1e6 / duration * 100, 99.9)
-                db.execute("UPDATE jobs SET progress=? WHERE id=?", (round(pct, 1), job_id))
-            except ValueError:
-                pass
+        key, sep, value = line.strip().partition("=")
+        if sep:
+            report[key] = value
+        if key == "progress":  # end of one progress block (about every half second)
+            if time.time() - last_write > PROGRESS_EVERY or value == "end":
+                last_write = time.time()
+                pct, speed = progress_from(report, duration, fps)
+                if pct is not None:
+                    note = None
+                    if speed and speed > 0 and duration:
+                        left = duration * (1 - pct / 100) / speed
+                        note = f"{speed:.1f}× real time · about {_eta(left)} left"
+                    db.execute("UPDATE jobs SET progress=?, message=? WHERE id=?", (round(pct, 1), note, job_id))
+            report = {}
         if job_id in _cancel:
             proc.send_signal(signal.SIGCONT)
             proc.terminate()
@@ -319,7 +373,8 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
     commands = repair_commands(src, tmp, info) if repair else build_commands(src, tmp, encoder, s, info)
     for cmd in commands:
         log.info("Encoding %s with %s", src, encoder)
-        code, err = _run_ffmpeg(cmd, jid, info.get("duration") or 0, s)
+        fps = float((info.get("video") or [{}])[0].get("fps") or 0)
+        code, err = _run_ffmpeg(cmd, jid, info.get("duration") or 0, s, fps)
         if jid in _cancel:
             _cancel.discard(jid)
             _cleanup(tmp)
@@ -363,6 +418,14 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
         finish("done", "Repaired: stream headers rebuilt, nothing re-encoded", new_size)
     else:
         finish("done", f"Saved {_human(old_size - new_size)} ({100 - new_size * 100 / old_size:.0f}%)", new_size)
+
+
+def _eta(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 90:
+        return f"{seconds} sec"
+    minutes = round(seconds / 60)
+    return f"{minutes} min" if minutes < 90 else f"{minutes // 60} h {minutes % 60} min"
 
 
 def _human(n: float) -> str:

@@ -126,3 +126,27 @@ def test_repair_rebuilds_headers(env):
     from nativarr import probe
     out = probe.probe(path)
     assert len(out["audio"]) == 1 and len(out["subtitles"]) == 1
+
+
+def test_progress_updates_while_converting(env, monkeypatch):
+    from nativarr import config, converter, db, scanner
+    movies, s = setup_library(env, {"Long (2019)/Long (2019).mkv": {"seconds": 12, "size": "640x360"}})
+    scanner.run_scan()
+    f = db.one("SELECT * FROM files")
+    converter.enqueue([f["id"]])
+    job = db.one("SELECT * FROM jobs")
+    converter.state["encoders_available"] = ["libx265"]
+    monkeypatch.setattr(converter, "PROGRESS_EVERY", 0)
+    seen = []
+    real = db.execute
+
+    def spy(sql, params=()):
+        if sql.startswith("UPDATE jobs SET progress=?, message=?"):
+            seen.append(params[0])
+        return real(sql, params)
+    monkeypatch.setattr(converter.db, "execute", spy)
+    converter.process(job, config.load())
+    assert db.one("SELECT status FROM jobs")["status"] == "done"
+    middle = [p for p in seen if 1 < p < 99]
+    assert middle, f"progress never moved between 1% and 99%: {seen}"
+    assert seen == sorted(seen)  # only goes up

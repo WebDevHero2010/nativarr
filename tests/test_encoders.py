@@ -31,3 +31,14 @@ def test_auto_prefers_fastest(monkeypatch):
     assert converter.choose_encoder(config.Settings()) == "hevc_nvenc"
     assert converter.choose_encoder(config.Settings(encoder="hevc_vaapi")) == "hevc_vaapi"
     assert converter.choose_encoder(config.Settings(encoder="hevc_qsv")) == "hevc_nvenc"  # not available here
+
+
+def test_progress_parsing():
+    # Frame counting wins: copied audio can put out_time ahead of the video.
+    pct, speed = converter.progress_from({"frame": "240", "out_time_us": "50000000", "speed": "2.5x"}, 100, 24)
+    assert round(pct) == 10 and speed == 2.5
+    # Builds that report the time as N/A still work from frames; time alone works when frames are missing.
+    assert round(converter.progress_from({"frame": "1200", "out_time_us": "N/A"}, 100, 24)[0]) == 50
+    assert round(converter.progress_from({"out_time": "00:00:25.000000"}, 100, 0)[0]) == 25
+    assert converter.progress_from({"out_time_us": "N/A", "speed": "N/A"}, 100, 0) == (None, None)
+    assert converter.progress_from({"frame": "99999"}, 100, 24)[0] == 99.9
