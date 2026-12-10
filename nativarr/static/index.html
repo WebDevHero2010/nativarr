@@ -216,7 +216,8 @@
           </select>
         </label>
         <p class="muted" id="enc-available"></p>
-        <label>Quality (lower = better quality, bigger files; 22–26 is typical) <input name="quality" type="number" min="10" max="40"></label>
+        <label>Quality for NVIDIA and software encoding (lower = better quality, bigger files; 22–26 is typical) <input name="quality" type="number" min="10" max="40"></label>
+        <p class="muted">Every conversion is capped below the original file's bitrate, so it can't come out bigger. Intel and AMD GPUs aim for the estimated size shown in the Library.</p>
         <label>Only consider files larger than (MB) <input name="min_file_size_mb" type="number" min="0"></label>
         <label>Keep a conversion only if it saves at least (%) <input name="min_savings_percent" type="number" min="0" max="90"></label>
         <label class="check"><input type="checkbox" name="schedule_enabled"> Only convert during set hours</label>

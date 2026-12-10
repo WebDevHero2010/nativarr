@@ -110,6 +110,30 @@ def output_ext(src: str) -> str:
     return ext if ext in KEEP_EXTS else ".mkv"
 
 
+MIN_TARGET_BPP = 0.03  # never aim below this many bits per pixel per frame (keeps lean sources watchable)
+
+
+def size_budget(info: dict) -> dict | None:
+    """Bitrates (bits/s) that keep the converted video smaller than the original.
+
+    target: what the estimate promised (source video bitrate minus the expected HEVC savings)
+    maxrate: a hard ceiling below the source bitrate, so the result can't come out bigger."""
+    from .analyze import HEVC_SAVINGS
+    v = (info.get("video") or [{}])[0]
+    duration = info.get("duration") or 0
+    audio = sum(a.get("bitrate") or 0 for a in info.get("audio") or [])
+    total = info.get("bitrate") or (info.get("size", 0) * 8 / duration if duration else 0)
+    src = v.get("bitrate") or (total - audio if total > audio else total * 0.85)
+    if not src or src < 100_000:
+        return None
+    target = src * (1 - HEVC_SAVINGS.get(v.get("codec"), 0.4))
+    pixels = (v.get("width") or 0) * (v.get("height") or 0) * (v.get("fps") or 24)
+    if pixels:
+        target = max(target, pixels * MIN_TARGET_BPP)
+    maxrate = max(src * 0.8, target * 1.2)
+    return {"target": int(target), "maxrate": int(maxrate), "bufsize": int(maxrate * 2)}
+
+
 def build_commands(src: str, dst: str, encoder: str, s: config.Settings, info: dict) -> list[list[str]]:
     """Return one or more ffmpeg commands to try in order (hardware decode first, then fallbacks)."""
     is_mp4 = os.path.splitext(dst)[1].lower() in MP4_EXTS
@@ -128,11 +152,14 @@ def build_commands(src: str, dst: str, encoder: str, s: config.Settings, info: d
     tail += ["-progress", "pipe:1", "-nostats", dst]
     head = [FFMPEG, "-hide_banner", "-nostdin", "-y", "-v", "error"]
     q = str(s.quality)
+    budget = size_budget(info)
+    cap = (["-maxrate", str(budget["maxrate"]), "-bufsize", str(budget["bufsize"])] if budget else [])
 
     if encoder == "hevc_nvenc":
         profile = ["-profile:v", "main10"] if ten_bit else []
-        enc = ["-c:v", "hevc_nvenc", "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", q, "-b:v", "0", *profile]
-        legacy = ["-c:v", "hevc_nvenc", "-preset", "slow", "-rc", "vbr", "-cq", q, "-b:v", "0", *profile]
+        rate = ["-b:v", str(budget["target"]), *cap] if budget else ["-b:v", "0"]
+        enc = ["-c:v", "hevc_nvenc", "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", q, *rate, *profile]
+        legacy = ["-c:v", "hevc_nvenc", "-preset", "slow", "-rc", "vbr", "-cq", q, *rate, *profile]
         pix = ["-pix_fmt", "p010le" if ten_bit else "yuv420p"]
         return [
             head + ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-i", src, *copy, *enc, *tail],
@@ -142,24 +169,38 @@ def build_commands(src: str, dst: str, encoder: str, s: config.Settings, info: d
     if encoder == "hevc_vaapi":
         dev = state.get("vaapi_device") or s.vaapi_device
         fmt = "p010" if ten_bit else "nv12"
-        enc = ["-c:v", "hevc_vaapi", "-rc_mode", "CQP", "-qp", q]
-        hw = head + ["-hwaccel", "vaapi", "-hwaccel_device", dev, "-hwaccel_output_format", "vaapi",
-                     "-i", src, *copy, *enc, *tail]
-        sw = head + ["-vaapi_device", dev, "-i", src, "-vf", f"format={fmt},hwupload", *copy, *enc, *tail]
-        attempts = [hw, sw]
-        if ten_bit:  # older chips (like the DS918+) only encode 8-bit HEVC
-            attempts.append(head + ["-vaapi_device", dev, "-i", src, "-vf", "format=nv12,hwupload",
+        # Aim for a size (VBR) rather than a fixed quantizer: with a fixed quantizer, older chips such as
+        # the DS918+ can produce files bigger than an already efficient original. Fixed quality is kept as
+        # a fallback for chips without VBR support.
+        modes = []
+        if budget:
+            modes.append(["-c:v", "hevc_vaapi", "-rc_mode", "VBR", "-b:v", str(budget["target"]), *cap])
+        modes.append(["-c:v", "hevc_vaapi", "-rc_mode", "CQP", "-qp", q])
+        attempts = []
+        for enc in modes:
+            attempts.append(head + ["-hwaccel", "vaapi", "-hwaccel_device", dev, "-hwaccel_output_format", "vaapi",
+                                    "-i", src, *copy, *enc, *tail])
+            attempts.append(head + ["-vaapi_device", dev, "-i", src, "-vf", f"format={fmt},hwupload",
                                     *copy, *enc, *tail])
+            if ten_bit:  # older chips (like the DS918+) only encode 8-bit HEVC
+                attempts.append(head + ["-vaapi_device", dev, "-i", src, "-vf", "format=nv12,hwupload",
+                                        *copy, *enc, *tail])
         return attempts
     if encoder == "hevc_qsv":
         dev = state.get("qsv_device") or s.vaapi_device
         fmt = "p010le" if ten_bit else "nv12"
-        enc = ["-c:v", "hevc_qsv", "-global_quality", q, "-preset", "medium"]
+        modes = []
+        if budget:
+            modes.append(["-c:v", "hevc_qsv", "-b:v", str(budget["target"]), *cap, "-preset", "medium"])
+        modes.append(["-c:v", "hevc_qsv", "-global_quality", q, "-preset", "medium"])
         return [head + ["-init_hw_device", f"vaapi=va:{dev}", "-init_hw_device", "qsv=hw@va",
                         "-filter_hw_device", "hw", "-i", src,
-                        "-vf", f"format={fmt},hwupload=extra_hw_frames=64", *copy, *enc, *tail]]
+                        "-vf", f"format={fmt},hwupload=extra_hw_frames=64", *copy, *enc, *tail] for enc in modes]
     crf = str(max(s.quality - 2, 0))
-    enc = ["-c:v", "libx265", "-crf", crf, "-preset", "medium", "-x265-params", "log-level=error"]
+    x265 = "log-level=error"
+    if budget:  # constant quality, but never above the ceiling
+        x265 += f":vbv-maxrate={budget['maxrate'] // 1000}:vbv-bufsize={budget['bufsize'] // 1000}"
+    enc = ["-c:v", "libx265", "-crf", crf, "-preset", "medium", "-x265-params", x265]
     if ten_bit:
         enc += ["-pix_fmt", "yuv420p10le"]
     return [head + ["-i", src, *copy, *enc, *tail]]
@@ -420,7 +461,11 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
         _cleanup(tmp)
         db.execute("UPDATE files SET no_convert=1, savings=0 WHERE id=?", (job["file_id"],))
         scanner.reanalyze_all()
-        return finish("skipped", f"Only {100 - new_size * 100 / old_size:.0f}% smaller; kept the original", new_size)
+        if new_size >= old_size:
+            note = "Came out larger than the original, so the original was kept"
+        else:
+            note = f"Only {100 - new_size * 100 / old_size:.0f}% smaller (needs {s.min_savings_percent}%), so the original was kept"
+        return finish("skipped", note, new_size)
 
     try:
         final = replace_original(src, tmp, s)

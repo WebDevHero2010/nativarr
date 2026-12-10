@@ -113,6 +113,12 @@ def init() -> None:
         jcols = {r[1] for r in c.execute("PRAGMA table_info(jobs)")}
         if "kind" not in jcols:
             c.execute("ALTER TABLE jobs ADD COLUMN kind TEXT DEFAULT 'convert'")
+        version = c.execute("PRAGMA user_version").fetchone()[0]
+        if version < 1:
+            # 0.5.8: conversions are now capped below the original's bitrate, so files skipped before
+            # (often because the old fixed-quality encode came out bigger) get another chance.
+            c.execute("UPDATE files SET no_convert=0")
+            c.execute("PRAGMA user_version=1")
         # Jobs that were running when the app stopped go back to the queue.
         c.execute("UPDATE jobs SET status='queued', progress=0 WHERE status='running'")
 

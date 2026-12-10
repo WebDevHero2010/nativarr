@@ -45,7 +45,7 @@ The screenshots use a demo library of invented titles with generated artwork.
 | ASS/SSA styled subtitles | Warning | May be burned in, which forces a transcode |
 | Very high bitrate | Warning | May buffer, especially over Wi-Fi |
 | AVI or MPEG-TS container, older codecs, interlaced video | Info | Plays, but remuxing or converting is recommended |
-| H.264 and older codecs | Info | Space-saving candidate for HEVC |
+| H.264 and older codecs | Info | Space-saving candidate for HEVC (files that are already very efficiently compressed are left alone) |
 | Blu-ray style 4K stream (frame delimiters, repeated headers) *(deep check)* | Warning | In testing, 4K files like this didn't direct play on a Shield until repaired. Make a test clip first |
 | HEVC High tier *(deep check)* | Warning | Some players refuse it |
 | Stream headers stored in the file don't match the video *(deep check)* | Warning | Players that rely on the stored copy may fail to start; **Repair** rebuilds them |
@@ -60,7 +60,7 @@ Device profiles are plain JSON. To add your own device, copy `nativarr/profiles/
 
 **Converting to HEVC**
 
-1. The file is encoded into the cache folder. All audio, subtitle and chapter tracks are copied unchanged.
+1. The file is encoded into the cache folder, capped below the original's bitrate so it can't come out bigger. Intel and AMD GPUs aim for the estimated size; NVIDIA and software encoding use the Quality setting within that cap. All audio, subtitle and chapter tracks are copied unchanged.
 2. The new file is checked: it must be readable, contain HEVC video, be the same length (within 1%), and keep every audio and subtitle track.
 3. It must be at least 20% smaller (adjustable). If not, the original is kept and Nativarr stops suggesting that file.
 4. Only then is the original replaced, atomically, in the same folder. Set a **backup folder** in Settings if you want to keep originals.

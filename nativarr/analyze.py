@@ -15,8 +15,9 @@ SEVERITY_RANK = {TRANSCODE: 0, WARNING: 1, INFO: 2}
 SHRINKABLE = {"h264", "mpeg4", "mpeg2video", "vc1", "msmpeg4v3", "wmv3"}
 # Roughly how much smaller HEVC makes the video track at similar quality.
 HEVC_SAVINGS = {"h264": 0.45, "mpeg4": 0.6, "mpeg2video": 0.65, "vc1": 0.55, "msmpeg4v3": 0.6, "wmv3": 0.55}
-# Below this many bits per pixel per frame, the source is already lean and gains are small.
-MIN_BPP = 0.05
+# Below this many bits per pixel per frame, the source is already lean: HEVC (especially from hardware
+# encoders) can't shrink it much without visible loss. 0.07 is about 2.6 Mbps for 1080p at 24 fps.
+MIN_BPP = 0.07
 
 CONTAINER_NAMES = {"matroska,webm": "matroska", "mov,mp4,m4a,3gp,3g2,mj2": "mp4"}
 

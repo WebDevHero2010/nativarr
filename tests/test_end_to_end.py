@@ -174,3 +174,25 @@ def test_pause_and_resume(env, monkeypatch):
     converter.set_paused(False)
     t.join(120)
     assert db.one("SELECT status FROM jobs")["status"] == "done"
+
+
+def test_conversion_never_comes_out_bigger(env, tmp_path):
+    """A noisy, efficiently compressed source at a very high quality setting would grow without the cap."""
+    import subprocess
+    from conftest import FFMPEG
+    from nativarr import config, converter, db, scanner
+    movies = env / "media" / "Movies"
+    src = movies / "Noisy (2010)" / "Noisy (2010).mkv"
+    src.parent.mkdir(parents=True)
+    subprocess.run([FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=6",
+                    "-vf", "noise=alls=40:allf=t", "-c:v", "libx264", "-b:v", "1500k", "-an", str(src)], check=True)
+    config.save(config.Settings(libraries=[config.Library(path=str(movies))], min_file_size_mb=0, quality=10,
+                                encoder="libx265", schedule_enabled=False, min_savings_percent=0))
+    scanner.run_scan()
+    f = db.one("SELECT * FROM files")
+    converter.enqueue([f["id"]])
+    converter.state["encoders_available"] = ["libx265"]
+    converter.process(db.one("SELECT * FROM jobs"), config.load())
+    job = db.one("SELECT * FROM jobs")
+    assert job["status"] == "done", job
+    assert job["new_size"] < job["old_size"]
