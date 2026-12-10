@@ -1,6 +1,7 @@
 """Background queue that re-encodes video to HEVC, verifies the result, then swaps it in."""
 from __future__ import annotations
 
+import glob
 import logging
 import os
 import shutil
@@ -15,12 +16,17 @@ from . import config, db, plex, probe, scanner
 
 log = logging.getLogger("directarr.convert")
 
-FFMPEG = "ffmpeg"
+FFMPEG = os.environ.get("DIRECTARR_FFMPEG", "ffmpeg")
 MP4_EXTS = {".mp4", ".m4v", ".mov"}
 KEEP_EXTS = MP4_EXTS | {".mkv"}
+# Fastest first when "Automatic" is chosen.
+ENCODER_ORDER = ["hevc_nvenc", "hevc_vaapi", "hevc_qsv", "libx265"]
+ENCODER_NAMES = {"hevc_nvenc": "NVIDIA NVENC", "hevc_vaapi": "VAAPI", "hevc_qsv": "Intel Quick Sync (QSV)",
+                 "libx265": "Software (x265)"}
+VENDORS = {"0x8086": "Intel", "0x1002": "AMD", "0x10de": "NVIDIA"}
 
 state: dict[str, Any] = {"status": "idle", "detail": "", "job_id": None, "paused": False, "encoder": None,
-                         "encoders_available": []}
+                         "encoders_available": [], "hardware": [], "vaapi_device": None}
 _wake = threading.Event()
 _cancel: set[int] = set()
 
@@ -34,22 +40,61 @@ def _try(cmd: list[str]) -> bool:
         return False
 
 
+def render_devices() -> list[dict[str, str]]:
+    """GPUs visible in the container, e.g. [{"path": "/dev/dri/renderD128", "vendor": "Intel"}]."""
+    out = []
+    for path in sorted(glob.glob("/dev/dri/renderD*")):
+        vendor = "Unknown"
+        try:
+            with open(f"/sys/class/drm/{os.path.basename(path)}/device/vendor") as fh:
+                vendor = VENDORS.get(fh.read().strip(), "Unknown")
+        except OSError:
+            pass
+        out.append({"path": path, "vendor": vendor})
+    return out
+
+
 def detect_encoders(s: config.Settings | None = None) -> list[str]:
+    """Try a tiny test encode with each encoder and keep the ones that work on this machine."""
     s = s or config.load()
     test_src = ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24", "-frames:v", "5"]
-    found = []
-    if os.path.exists(s.vaapi_device) and _try(
-            [FFMPEG, "-hide_banner", "-v", "error", "-vaapi_device", s.vaapi_device, *test_src,
-             "-vf", "format=nv12,hwupload", "-c:v", "hevc_vaapi", "-f", "null", "-"]):
-        found.append("hevc_vaapi")
-    if os.path.exists("/dev/dri") and _try(
-            [FFMPEG, "-hide_banner", "-v", "error", "-init_hw_device", "qsv=hw", "-filter_hw_device", "hw",
-             *test_src, "-vf", "format=nv12,hwupload=extra_hw_frames=64", "-c:v", "hevc_qsv", "-f", "null", "-"]):
-        found.append("hevc_qsv")
-    if _try([FFMPEG, "-hide_banner", "-v", "error", *test_src, "-c:v", "libx265", "-f", "null", "-"]):
+    base = [FFMPEG, "-hide_banner", "-v", "error"]
+    found: list[str] = []
+    hardware: list[str] = []
+
+    if _try([*base, *test_src, "-c:v", "hevc_nvenc", "-f", "null", "-"]):
+        found.append("hevc_nvenc")
+        hardware.append("NVIDIA GPU (NVENC)")
+
+    devices = render_devices()
+    preferred = [d for d in devices if d["path"] == s.vaapi_device] + [d for d in devices if d["path"] != s.vaapi_device]
+    state["vaapi_device"] = None
+    for d in preferred:
+        if d["vendor"] == "NVIDIA":
+            continue  # NVIDIA cards use NVENC, not VAAPI
+        if _try([*base, "-vaapi_device", d["path"], *test_src, "-vf", "format=nv12,hwupload",
+                 "-c:v", "hevc_vaapi", "-f", "null", "-"]):
+            found.append("hevc_vaapi")
+            state["vaapi_device"] = d["path"]
+            hardware.append(f"{d['vendor']} GPU (VAAPI, {d['path']})")
+            break
+
+    for d in devices:
+        if d["vendor"] != "Intel":
+            continue
+        if _try([*base, "-init_hw_device", f"vaapi=va:{d['path']}", "-init_hw_device", "qsv=hw@va",
+                 "-filter_hw_device", "hw", *test_src, "-vf", "format=nv12,hwupload=extra_hw_frames=64",
+                 "-c:v", "hevc_qsv", "-f", "null", "-"]):
+            found.append("hevc_qsv")
+            state["qsv_device"] = d["path"]
+            break
+
+    if _try([*base, *test_src, "-c:v", "libx265", "-f", "null", "-"]):
         found.append("libx265")
-    state["encoders_available"] = found
-    return found
+    state["encoders_available"] = sorted(found, key=ENCODER_ORDER.index)
+    state["hardware"] = hardware
+    log.info("Encoders that work here: %s", ", ".join(state["encoders_available"]) or "none")
+    return state["encoders_available"]
 
 
 def choose_encoder(s: config.Settings) -> str:
@@ -83,21 +128,34 @@ def build_commands(src: str, dst: str, encoder: str, s: config.Settings, info: d
     head = [FFMPEG, "-hide_banner", "-nostdin", "-y", "-v", "error"]
     q = str(s.quality)
 
+    if encoder == "hevc_nvenc":
+        profile = ["-profile:v", "main10"] if ten_bit else []
+        enc = ["-c:v", "hevc_nvenc", "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", q, "-b:v", "0", *profile]
+        legacy = ["-c:v", "hevc_nvenc", "-preset", "slow", "-rc", "vbr", "-cq", q, "-b:v", "0", *profile]
+        pix = ["-pix_fmt", "p010le" if ten_bit else "yuv420p"]
+        return [
+            head + ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-i", src, *copy, *enc, *tail],
+            head + ["-i", src, *copy, *enc, *pix, *tail],      # software decode (e.g. codecs the GPU can't decode)
+            head + ["-i", src, *copy, *legacy, *pix, *tail],   # older drivers without the p1-p7 presets
+        ]
     if encoder == "hevc_vaapi":
+        dev = state.get("vaapi_device") or s.vaapi_device
         fmt = "p010" if ten_bit else "nv12"
         enc = ["-c:v", "hevc_vaapi", "-rc_mode", "CQP", "-qp", q]
-        hw = head + ["-hwaccel", "vaapi", "-hwaccel_device", s.vaapi_device, "-hwaccel_output_format", "vaapi",
+        hw = head + ["-hwaccel", "vaapi", "-hwaccel_device", dev, "-hwaccel_output_format", "vaapi",
                      "-i", src, *copy, *enc, *tail]
-        sw = head + ["-vaapi_device", s.vaapi_device, "-i", src, "-vf", f"format={fmt},hwupload", *copy, *enc, *tail]
+        sw = head + ["-vaapi_device", dev, "-i", src, "-vf", f"format={fmt},hwupload", *copy, *enc, *tail]
         attempts = [hw, sw]
         if ten_bit:  # older chips (like the DS918+) only encode 8-bit HEVC
-            attempts.append(head + ["-vaapi_device", s.vaapi_device, "-i", src, "-vf", "format=nv12,hwupload",
+            attempts.append(head + ["-vaapi_device", dev, "-i", src, "-vf", "format=nv12,hwupload",
                                     *copy, *enc, *tail])
         return attempts
     if encoder == "hevc_qsv":
+        dev = state.get("qsv_device") or s.vaapi_device
         fmt = "p010le" if ten_bit else "nv12"
         enc = ["-c:v", "hevc_qsv", "-global_quality", q, "-preset", "medium"]
-        return [head + ["-init_hw_device", "qsv=hw", "-filter_hw_device", "hw", "-i", src,
+        return [head + ["-init_hw_device", f"vaapi=va:{dev}", "-init_hw_device", "qsv=hw@va",
+                        "-filter_hw_device", "hw", "-i", src,
                         "-vf", f"format={fmt},hwupload=extra_hw_frames=64", *copy, *enc, *tail]]
     crf = str(max(s.quality - 2, 0))
     enc = ["-c:v", "libx265", "-crf", crf, "-preset", "medium", "-x265-params", "log-level=error"]

@@ -39,7 +39,7 @@ Profiles are plain JSON. Copy `directarr/profiles/nvidia_shield_2019.json` into 
 
 The queue only runs during the hours you choose (1–7 AM by default). It pauses the encode while someone is watching Plex, and it resumes where it left off.
 
-**Encoders:** Intel Quick Sync through VAAPI (preferred), then QSV, then software x265. Directarr tests which ones work on your system at startup.
+**Encoders:** Directarr runs a tiny test encode at startup and uses the fastest one that works: NVIDIA NVENC, then VAAPI (Intel or AMD graphics), then Intel Quick Sync (QSV), then software x265. The image includes Jellyfin's open-source ffmpeg build, which bundles the Intel and AMD drivers. See [Hardware encoding](#hardware-encoding) for setup.
 
 ## Install on a Synology NAS (DS918+ and other Intel Plus models)
 
@@ -77,6 +77,33 @@ You'll need DSM 7.2 or later with **Container Manager** installed.
 
 **Quick Sync check:** the Convert page shows the encoders that work. If it only lists `libx265`, the container can't reach the GPU. Make sure the `devices` lines are in the compose file. If the problem remains, run `ls -l /dev/dri` over SSH and confirm that `renderD128` exists. Directarr adds itself to that device's group automatically.
 
+## Hardware encoding
+
+| Hardware | Encoder | What to add to the compose file |
+|---|---|---|
+| Intel graphics: most Celeron J/N Synology models, NUCs, Intel desktops | VAAPI or QSV | `devices: ["/dev/dri:/dev/dri"]` |
+| AMD Radeon graphics or Ryzen APU (with built-in Radeon graphics) | VAAPI | `devices: ["/dev/dri:/dev/dri"]` |
+| NVIDIA GeForce, Quadro or RTX (GTX 950 / 1050 or newer for HEVC) | NVENC | The NVIDIA settings below |
+| No GPU: AMD Ryzen Synology (DS923+, DS1522+), Atom C, Xeon D, Raspberry Pi, Docker on a Mac | Software x265 | Nothing, but it's slow. Scanning and renaming are unaffected |
+
+**NVIDIA:** install the NVIDIA driver and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) on the host, then add this to the `directarr` service:
+
+```yaml
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+```
+
+On Unraid, install the **Nvidia Driver** plugin, add `--runtime=nvidia` to Extra Parameters, and set the `NVIDIA_VISIBLE_DEVICES` variable to your GPU's ID (or `all`).
+
+**More than one GPU:** Directarr tries every `/dev/dri/renderD*` device and uses the first one that works. To prefer a specific card, set `vaapi_device` in `/config/settings.json` (for example `/dev/dri/renderD129`). To choose between NVENC and VAAPI, use **Settings → Converting → Encoder**.
+
+To see what was found, open the **Convert** page. It lists the hardware in use, for example "AMD GPU (VAAPI, /dev/dri/renderD128)" or "NVIDIA GPU (NVENC)".
+
 ## Other systems
 
 Any Docker host works the same way: Linux, Windows (Docker Desktop), macOS (Docker Desktop, software encoding only), Unraid, TrueNAS or QNAP. Use the compose file in this repo and change the volume paths.
@@ -84,7 +111,7 @@ Any Docker host works the same way: Linux, Windows (Docker Desktop), macOS (Dock
 Running without Docker (for development):
 
 ```bash
-pip install -r requirements.txt   # also needs ffmpeg and ffprobe on your PATH
+pip install -r requirements.txt   # also needs ffmpeg and ffprobe on your PATH (or set DIRECTARR_FFMPEG / DIRECTARR_FFPROBE)
 DIRECTARR_CONFIG_DIR=./data/config DIRECTARR_CACHE_DIR=./data/cache python -m directarr
 ```
 

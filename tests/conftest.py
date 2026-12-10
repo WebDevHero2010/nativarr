@@ -8,7 +8,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-HAS_FFMPEG = shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
+FFMPEG = os.environ.get("DIRECTARR_FFMPEG", "ffmpeg")
+FFPROBE = os.environ.get("DIRECTARR_FFPROBE", "ffprobe")
+HAS_FFMPEG = shutil.which(FFMPEG) is not None and shutil.which(FFPROBE) is not None
 
 
 @pytest.fixture()
@@ -28,7 +30,7 @@ def env(tmp_path, monkeypatch):
 def make_video(path: Path, vcodec="libx264", acodec="aac", seconds=2, size="320x240", subs=None, extra=()):
     """Create a tiny real video file with ffmpeg."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    cmd = ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc2=size={size}:rate=24:duration={seconds}",
+    cmd = [FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc2=size={size}:rate=24:duration={seconds}",
            "-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}"]
     if subs:
         srt = path.with_suffix(".tmp.srt")

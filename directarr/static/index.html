@@ -177,8 +177,9 @@
         <h3>Converting</h3>
         <label>Encoder
           <select name="encoder">
-            <option value="auto">Automatic (best available)</option>
-            <option value="hevc_vaapi">Intel Quick Sync (VAAPI)</option>
+            <option value="auto">Automatic (fastest that works)</option>
+            <option value="hevc_nvenc">NVIDIA GPU (NVENC)</option>
+            <option value="hevc_vaapi">Intel or AMD GPU (VAAPI)</option>
             <option value="hevc_qsv">Intel Quick Sync (QSV)</option>
             <option value="libx265">Software (x265, slow)</option>
           </select>

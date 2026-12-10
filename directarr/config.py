@@ -44,9 +44,9 @@ class Settings(BaseModel):
     min_savings_percent: int = 20
 
     # Conversion
-    encoder: Literal["auto", "hevc_vaapi", "hevc_qsv", "libx265"] = "auto"
+    encoder: Literal["auto", "hevc_nvenc", "hevc_vaapi", "hevc_qsv", "libx265"] = "auto"
     quality: int = 24  # VAAPI/QSV quantizer; libx265 uses quality - 2 as CRF
-    vaapi_device: str = "/dev/dri/renderD128"
+    vaapi_device: str = "/dev/dri/renderD128"  # preferred GPU; others are tried if it doesn't work
     schedule_enabled: bool = True
     schedule_start: str = "01:00"
     schedule_end: str = "07:00"

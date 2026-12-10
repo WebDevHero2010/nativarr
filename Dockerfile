@@ -1,21 +1,26 @@
 FROM python:3.12-slim-bookworm
 
-ARG TARGETARCH
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     DIRECTARR_CONFIG_DIR=/config \
     DIRECTARR_CACHE_DIR=/cache \
-    DIRECTARR_PORT=8484
+    DIRECTARR_PORT=8484 \
+    DIRECTARR_FFMPEG=/usr/lib/jellyfin-ffmpeg/ffmpeg \
+    DIRECTARR_FFPROBE=/usr/lib/jellyfin-ffmpeg/ffprobe \
+    NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
 
-# ffmpeg plus Intel GPU drivers for Quick Sync (VAAPI and QSV) on x86 NAS models.
-RUN sed -i 's/^Components: main$/Components: main contrib non-free non-free-firmware/' /etc/apt/sources.list.d/debian.sources \
+# Jellyfin's open-source ffmpeg build ships with the GPU drivers for hardware encoding:
+# Intel (VAAPI and Quick Sync), AMD (VAAPI) and NVIDIA (NVENC, with the NVIDIA container toolkit).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl gnupg \
+ && mkdir -p /etc/apt/keyrings \
+ && curl -fsSL https://repo.jellyfin.org/jellyfin_team.gpg.key | gpg --dearmor -o /etc/apt/keyrings/jellyfin.gpg \
+ && printf 'Types: deb\nURIs: https://repo.jellyfin.org/debian\nSuites: bookworm\nComponents: main\nArchitectures: %s\nSigned-By: /etc/apt/keyrings/jellyfin.gpg\n' \
+      "$(dpkg --print-architecture)" > /etc/apt/sources.list.d/jellyfin.sources \
  && apt-get update \
- && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
- && if [ "$TARGETARCH" = "amd64" ] || [ -z "$TARGETARCH" ]; then \
-      for pkg in intel-media-va-driver-non-free i965-va-driver-shaders libmfx1 vainfo; do \
-        apt-get install -y --no-install-recommends "$pkg" || echo "Skipping unavailable package $pkg"; \
-      done; \
-    fi \
+ && (apt-get install -y --no-install-recommends jellyfin-ffmpeg7 || apt-get install -y --no-install-recommends jellyfin-ffmpeg) \
+ && "$DIRECTARR_FFMPEG" -hide_banner -version | head -1 \
+ && apt-get purge -y curl gnupg && apt-get autoremove -y \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

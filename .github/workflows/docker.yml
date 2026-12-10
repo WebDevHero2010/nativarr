@@ -24,13 +24,32 @@ jobs:
 
   docker:
     needs: test
-    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
+
+      # Build the image locally first and run the tests inside it, using the bundled ffmpeg.
+      - name: Build test image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: directarr:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Test inside the image
+        run: |
+          docker run --rm --entrypoint sh -v "$PWD/tests:/app/tests" directarr:ci -c '
+            set -e
+            "$DIRECTARR_FFMPEG" -hide_banner -encoders | grep -E "hevc_(nvenc|vaapi|qsv)|libx265"
+            pip install -q pytest
+            python -m pytest -q /app/tests'
+
       - uses: docker/login-action@v3
+        if: github.event_name != 'pull_request'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -43,10 +62,14 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
             type=semver,pattern={{version}}
             type=sha,format=short
-      - uses: docker/build-push-action@v6
+      - name: Build and publish
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

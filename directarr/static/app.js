@@ -268,9 +268,11 @@ $("#apply-btn").addEventListener("click", () => run(async () => {
 $("#dismiss-btn").addEventListener("click", () => run(async () => { await api("/api/renames/dismiss", { method: "POST", body: { ids: [...rsel] } }); loadRenames(); }));
 
 // ------------------------------------------------------------------ convert
+const ENCODER_LABEL = { hevc_nvenc: "NVIDIA NVENC", hevc_vaapi: "GPU (VAAPI)", hevc_qsv: "Intel Quick Sync (QSV)", libx265: "Software x265" };
 function renderWorker(w) {
   const label = { idle: "Idle", running: "Converting", waiting: "Waiting" }[w.status] || w.status;
-  $("#worker-card").innerHTML = `<h3>${label}${w.paused ? " (paused)" : ""}</h3><div class="muted">${esc(w.detail || (w.status === "idle" ? "Nothing in the queue." : ""))}</div><div class="muted">Encoder: ${esc(w.encoder || "detecting…")}${w.encoders_available?.length ? " · available: " + w.encoders_available.join(", ") : ""}</div>`;
+  const hw = w.hardware?.length ? w.hardware.join(", ") : "No GPU found, so conversions use the CPU (slow)";
+  $("#worker-card").innerHTML = `<h3>${label}${w.paused ? " (paused)" : ""}</h3><div class="muted">${esc(w.detail || (w.status === "idle" ? "Nothing in the queue." : ""))}</div><div class="muted">Using: <b>${esc(ENCODER_LABEL[w.encoder] || w.encoder || "checking…")}</b> · Hardware: ${esc(hw)}</div>`;
   $("#pause-btn").textContent = w.paused ? "Resume" : "Pause";
   $("#pause-btn").dataset.paused = w.paused ? "1" : "";
   if (w.status === "running") loadJobs(true);
@@ -325,7 +327,10 @@ async function loadSettings() {
   $("#libs").innerHTML = ""; s.libraries.forEach(libLine);
   $("#maps").innerHTML = ""; s.path_mappings.forEach(mapLine);
   const av = st.worker.encoders_available || [];
-  $("#enc-available").textContent = av.length ? "Working on this system: " + av.join(", ") : "Checking which encoders work…";
+  const hw = st.worker.hardware || [];
+  $("#enc-available").textContent = av.length
+    ? "Working on this system: " + av.map((e) => ENCODER_LABEL[e] || e).join(", ") + (hw.length ? ` (${hw.join(", ")})` : " (no GPU found)")
+    : "Checking which encoders work…";
 }
 function collect() {
   const form = $("#settings-form"), out = {};

@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from typing import Any
 
-FFPROBE = "ffprobe"
+FFPROBE = os.environ.get("DIRECTARR_FFPROBE", "ffprobe")
 
 
 class ProbeError(Exception):
