@@ -136,7 +136,7 @@ async function pollStatus() {
     }
     lastScanRunning = scanning;
     if (current === "convert") renderWorker(s.worker);
-  } catch (e) { $("#activity").textContent = "Can't reach Directarr"; }
+  } catch (e) { $("#activity").textContent = "Can't reach Nativarr"; }
   pollTimer = setTimeout(pollStatus, scanning ? 1500 : 4000);
 }
 $("#scan-stop").addEventListener("click", () => run(async () => {

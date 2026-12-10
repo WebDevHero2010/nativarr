@@ -1,10 +1,10 @@
-# Directarr on a Synology NAS (Container Manager → Project → Create).
+# Nativarr on a Synology NAS (Container Manager → Project → Create).
 # Change the paths on the left of each ":" to match your shares.
 services:
-  directarr:
-    image: ghcr.io/webdevhero2010/directarr:latest   # or comment this out and uncomment "build" to build it yourself
+  nativarr:
+    image: ghcr.io/webdevhero2010/nativarr:latest   # or comment this out and uncomment "build" to build it yourself
     # build: .
-    container_name: directarr
+    container_name: nativarr
     restart: unless-stopped
     ports:
       - "8484:8484"
@@ -12,11 +12,11 @@ services:
       - PUID=1026          # your DSM user ID (see README)
       - PGID=100           # "users" group on Synology
       - TZ=America/New_York
-      # - DIRECTARR_USERNAME=admin     # optional login for the web page
-      # - DIRECTARR_PASSWORD=change-me
+      # - NATIVARR_USERNAME=admin     # optional login for the web page
+      # - NATIVARR_PASSWORD=change-me
     devices:
       - /dev/dri:/dev/dri  # Intel Quick Sync (remove on NAS models without an Intel GPU)
     volumes:
-      - /volume1/docker/directarr/config:/config
-      - /volume1/docker/directarr/cache:/cache    # temporary files while converting; needs free space
+      - /volume1/docker/nativarr/config:/config
+      - /volume1/docker/nativarr/cache:/cache    # temporary files while converting; needs free space
       - /volume1/video:/media                     # your media share

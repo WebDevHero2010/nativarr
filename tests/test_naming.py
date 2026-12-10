@@ -1,6 +1,6 @@
 import os
 
-from directarr import config, naming
+from nativarr import config, naming
 
 
 def test_clean():
@@ -50,3 +50,27 @@ def test_plex_path_mapping():
     s = config.Settings(path_mappings=[config.PathMapping(plex="/volume1/video", local="/media")])
     assert config.map_plex_path("/volume1/video/Movies/a.mkv", s) == "/media/Movies/a.mkv"
     assert config.map_plex_path("/volume1/videos/a.mkv", s) == "/volume1/videos/a.mkv"
+
+
+def test_upgrade_from_directarr(env, monkeypatch):
+    """Databases and environment variables from the old Directarr name keep working."""
+    import importlib
+    import os
+    from nativarr import config, db
+    (config.CONFIG_DIR / "nativarr.db").unlink()
+    for suffix in ("-wal", "-shm"):
+        (config.CONFIG_DIR / f"nativarr.db{suffix}").unlink(missing_ok=True)
+    import sqlite3
+    con = sqlite3.connect(config.CONFIG_DIR / "directarr.db")
+    con.execute("CREATE TABLE marker (x)")
+    con.commit()
+    con.close()
+    db.init()
+    assert (config.CONFIG_DIR / "nativarr.db").exists() and not (config.CONFIG_DIR / "directarr.db").exists()
+    assert db.rows("SELECT name FROM sqlite_master WHERE name='marker'")
+
+    monkeypatch.setenv("DIRECTARR_PASSWORD", "old")
+    monkeypatch.delenv("NATIVARR_PASSWORD", raising=False)
+    import nativarr
+    importlib.reload(nativarr)
+    assert os.environ["NATIVARR_PASSWORD"] == "old"

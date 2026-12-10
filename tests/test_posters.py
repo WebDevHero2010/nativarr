@@ -5,7 +5,7 @@ from PIL import Image
 from conftest import HAS_FFMPEG, make_video
 import pytest
 
-from directarr import config, db, posters
+from nativarr import config, db, posters
 
 pytestmark = pytest.mark.skipif(not HAS_FFMPEG, reason="ffmpeg not installed")
 
@@ -49,7 +49,7 @@ def test_no_poster(env):
 
 
 def test_plex_poster(env, monkeypatch):
-    from directarr import plex
+    from nativarr import plex
     movies = env / "media" / "Movies"
     video = make_video(movies / "BR (2017)" / "BR (2017).mkv")
     fid = add_file(video, movies, "movies")

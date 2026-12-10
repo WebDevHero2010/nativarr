@@ -1,4 +1,4 @@
-from directarr import analyze, config, profiles
+from nativarr import analyze, config, profiles
 
 SHIELD = profiles.get("nvidia_shield_2019")
 

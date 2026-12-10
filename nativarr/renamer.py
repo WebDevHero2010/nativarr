@@ -9,7 +9,7 @@ from typing import Any
 
 from . import config, db, naming, plex
 
-log = logging.getLogger("directarr.rename")
+log = logging.getLogger("nativarr.rename")
 
 
 def sidecars(video_path: str) -> list[str]:

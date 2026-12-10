@@ -1,4 +1,4 @@
-from directarr import config, converter
+from nativarr import config, converter
 
 
 def cmds(encoder, ten_bit=False, dst="/c/out.mkv"):

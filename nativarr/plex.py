@@ -10,7 +10,7 @@ import httpx
 
 from . import config
 
-log = logging.getLogger("directarr.plex")
+log = logging.getLogger("nativarr.plex")
 
 
 class PlexError(Exception):
@@ -23,7 +23,7 @@ def _client(s: config.Settings | None = None) -> tuple[httpx.Client, config.Sett
         raise PlexError("Plex isn't set up yet")
     c = httpx.Client(base_url=s.plex_url.rstrip("/"), timeout=30, verify=False,
                      headers={"X-Plex-Token": s.plex_token, "Accept": "application/json",
-                              "X-Plex-Product": "Directarr", "X-Plex-Client-Identifier": "directarr"})
+                              "X-Plex-Product": "Nativarr", "X-Plex-Client-Identifier": "nativarr"})
     return c, s
 
 

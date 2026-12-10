@@ -2,11 +2,11 @@ FROM python:3.12-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    DIRECTARR_CONFIG_DIR=/config \
-    DIRECTARR_CACHE_DIR=/cache \
-    DIRECTARR_PORT=8484 \
-    DIRECTARR_FFMPEG=/usr/lib/jellyfin-ffmpeg/ffmpeg \
-    DIRECTARR_FFPROBE=/usr/lib/jellyfin-ffmpeg/ffprobe \
+    NATIVARR_CONFIG_DIR=/config \
+    NATIVARR_CACHE_DIR=/cache \
+    NATIVARR_PORT=8484 \
+    NATIVARR_FFMPEG=/usr/lib/jellyfin-ffmpeg/ffmpeg \
+    NATIVARR_FFPROBE=/usr/lib/jellyfin-ffmpeg/ffprobe \
     NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
 
 # Jellyfin's open-source ffmpeg build ships with the GPU drivers for hardware encoding:
@@ -19,19 +19,19 @@ RUN apt-get update \
       "$(dpkg --print-architecture)" > /etc/apt/sources.list.d/jellyfin.sources \
  && apt-get update \
  && (apt-get install -y --no-install-recommends jellyfin-ffmpeg7 || apt-get install -y --no-install-recommends jellyfin-ffmpeg) \
- && "$DIRECTARR_FFMPEG" -hide_banner -version | head -1 \
+ && "$NATIVARR_FFMPEG" -hide_banner -version | head -1 \
  && apt-get purge -y curl gnupg && apt-get autoremove -y \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY directarr ./directarr
+COPY nativarr ./nativarr
 COPY docker/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh && mkdir -p /config /cache
 
 EXPOSE 8484
 VOLUME ["/config", "/cache"]
-HEALTHCHECK --interval=60s --timeout=5s CMD python -c "import urllib.request,os;urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"DIRECTARR_PORT\",\"8484\")}/health')" || exit 1
+HEALTHCHECK --interval=60s --timeout=5s CMD python -c "import urllib.request,os;urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"NATIVARR_PORT\",\"8484\")}/health')" || exit 1
 ENTRYPOINT ["/entrypoint.sh"]
-CMD ["python", "-m", "directarr"]
+CMD ["python", "-m", "nativarr"]

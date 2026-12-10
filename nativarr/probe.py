@@ -6,7 +6,7 @@ import os
 import subprocess
 from typing import Any
 
-FFPROBE = os.environ.get("DIRECTARR_FFPROBE", "ffprobe")
+FFPROBE = os.environ.get("NATIVARR_FFPROBE", "ffprobe")
 
 
 class ProbeError(Exception):

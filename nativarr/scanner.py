@@ -11,7 +11,7 @@ from typing import Any
 
 from . import analyze, config, db, probe, profiles
 
-log = logging.getLogger("directarr.scan")
+log = logging.getLogger("nativarr.scan")
 
 VIDEO_EXTS = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts", ".m2ts", ".wmv", ".webm", ".mpg", ".mpeg", ".flv"}
 # Synology index folders, recycle bins and other places that never hold real media.

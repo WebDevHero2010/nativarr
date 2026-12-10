@@ -61,7 +61,14 @@ CREATE TABLE IF NOT EXISTS jobs (
 
 def _path():
     config.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    return config.CONFIG_DIR / "directarr.db"
+    new = config.CONFIG_DIR / "nativarr.db"
+    old = config.CONFIG_DIR / "directarr.db"  # name used before 0.3.0
+    if old.exists() and not new.exists():
+        for suffix in ("", "-wal", "-shm"):
+            src = config.CONFIG_DIR / f"directarr.db{suffix}"
+            if src.exists():
+                src.rename(config.CONFIG_DIR / f"nativarr.db{suffix}")
+    return new
 
 
 @contextmanager

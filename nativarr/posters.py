@@ -11,7 +11,7 @@ from PIL import Image
 
 from . import config, db, plex
 
-log = logging.getLogger("directarr.posters")
+log = logging.getLogger("nativarr.posters")
 
 WIDTH, HEIGHT = 120, 180  # 2:3, shown at 40x60 and 80x120 (sharp on high-DPI screens)
 LOCAL_NAMES = ("poster", "folder", "cover", "movie", "show")

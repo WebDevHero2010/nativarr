@@ -1,7 +1,7 @@
 """Plex client against a fake Plex server."""
 import httpx
 
-from directarr import config, plex
+from nativarr import config, plex
 
 SECTIONS = {"MediaContainer": {"Directory": [
     {"key": "1", "type": "movie", "title": "Movies", "Location": [{"path": "/volume1/video/Movies"}]},
@@ -76,6 +76,6 @@ def test_metadata_by_path_with_mapping_and_multi_episode(env, monkeypatch):
     assert ep["show"] == "Severance" and ep["episode"] == 1 and ep["episode_end"] == 2
     assert ep["episode_title"] == "Good News About Hell" and ep["ids"]["tvdb"] == "371980"
 
-    from directarr import naming
+    from nativarr import naming
     p = naming.target_path(ep, "/media/TV", ".mkv")
     assert p == "/media/TV/Severance (2022) {tvdb-371980}/Season 01/Severance (2022) - s01e01-e02 - Good News About Hell.mkv"

@@ -17,16 +17,16 @@ from fastapi.staticfiles import StaticFiles
 
 from . import __version__, config, converter, db, plex, posters, profiles, renamer, scanner
 
-logging.basicConfig(level=os.environ.get("DIRECTARR_LOG_LEVEL", "INFO"),
+logging.basicConfig(level=os.environ.get("NATIVARR_LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-log = logging.getLogger("directarr")
+log = logging.getLogger("nativarr")
 
 STATIC = Path(__file__).parent / "static"
-USER = os.environ.get("DIRECTARR_USERNAME", "")
-PASSWORD = os.environ.get("DIRECTARR_PASSWORD", "")
+USER = os.environ.get("NATIVARR_USERNAME", "")
+PASSWORD = os.environ.get("NATIVARR_PASSWORD", "")
 TOKEN_MASK = "••••••••"
 
-app = FastAPI(title="Directarr", version=__version__)
+app = FastAPI(title="Nativarr", version=__version__)
 
 
 @app.middleware("http")
@@ -41,7 +41,7 @@ async def basic_auth(request: Request, call_next):
             except (ValueError, UnicodeDecodeError):
                 ok = False
         if not ok:
-            return Response(status_code=401, headers={"WWW-Authenticate": 'Basic realm="Directarr"'})
+            return Response(status_code=401, headers={"WWW-Authenticate": 'Basic realm="Nativarr"'})
     return await call_next(request)
 
 
@@ -50,7 +50,7 @@ def startup() -> None:
     db.init()
     threading.Thread(target=converter.worker_loop, daemon=True, name="convert").start()
     threading.Thread(target=scanner.scheduler_loop, daemon=True, name="scheduler").start()
-    log.info("Directarr %s started. Config: %s", __version__, config.CONFIG_DIR)
+    log.info("Nativarr %s started. Config: %s", __version__, config.CONFIG_DIR)
 
 
 @app.get("/health")

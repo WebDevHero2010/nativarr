@@ -9,7 +9,7 @@ pytestmark = pytest.mark.skipif(not HAS_FFMPEG, reason="ffmpeg not installed")
 
 
 def setup_library(env, files):
-    from directarr import config
+    from nativarr import config
     movies = env / "media" / "Movies"
     for rel, kwargs in files.items():
         make_video(movies / rel, **kwargs)
@@ -20,7 +20,7 @@ def setup_library(env, files):
 
 
 def test_scan_rename_undo(env):
-    from directarr import db, renamer, scanner
+    from nativarr import db, renamer, scanner
     movies, _ = setup_library(env, {"Inception.2010.1080p.BluRay.x264/inception.mkv": {"subs": "srt"}})
     (movies / "Inception.2010.1080p.BluRay.x264" / "inception.en.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nHi\n")
     scanner.run_scan()
@@ -43,7 +43,7 @@ def test_scan_rename_undo(env):
 
 
 def test_flags_problem_files(env):
-    from directarr import db, scanner
+    from nativarr import db, scanner
     import subprocess
     from conftest import FFMPEG
     encoders = subprocess.run([FFMPEG, "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
@@ -61,7 +61,7 @@ def test_flags_problem_files(env):
 
 
 def test_convert_h264_to_hevc(env):
-    from directarr import config, converter, db, scanner
+    from nativarr import config, converter, db, scanner
     movies, s = setup_library(env, {"Big (2019)/Big (2019).mp4": {"seconds": 3, "size": "640x360",
                                                                    "subs": "mov_text"}})
     scanner.run_scan()
@@ -73,7 +73,7 @@ def test_convert_h264_to_hevc(env):
     converter.process(job, config.load())
     job = db.one("SELECT * FROM jobs")
     assert job["status"] == "done", job
-    from directarr import probe
+    from nativarr import probe
     out = probe.probe(str(movies / "Big (2019)" / "Big (2019).mp4"))
     assert out["video"][0]["codec"] == "hevc"
     assert len(out["audio"]) == 1 and len(out["subtitles"]) == 1
@@ -82,7 +82,7 @@ def test_convert_h264_to_hevc(env):
 
 def test_schedule_window():
     from datetime import datetime
-    from directarr import config, converter
+    from nativarr import config, converter
     s = config.Settings(schedule_enabled=True, schedule_start="23:00", schedule_end="06:00")
     assert converter.in_window(s, datetime(2026, 1, 1, 2, 0))
     assert not converter.in_window(s, datetime(2026, 1, 1, 12, 0))
@@ -92,7 +92,7 @@ def test_schedule_window():
 
 
 def test_stopping_while_listing_keeps_known_files(env, monkeypatch):
-    from directarr import db, scanner
+    from nativarr import db, scanner
     setup_library(env, {"A (2001)/A (2001).mkv": {}, "B (2002)/B (2002).mkv": {}})
     scanner.run_scan()
     assert db.one("SELECT COUNT(*) n FROM files")["n"] == 2

@@ -9,8 +9,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-CONFIG_DIR = Path(os.environ.get("DIRECTARR_CONFIG_DIR", "/config"))
-CACHE_DIR = Path(os.environ.get("DIRECTARR_CACHE_DIR", "/cache"))
+CONFIG_DIR = Path(os.environ.get("NATIVARR_CONFIG_DIR", "/config"))
+CACHE_DIR = Path(os.environ.get("NATIVARR_CACHE_DIR", "/cache"))
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
 
 
@@ -22,7 +22,7 @@ class Library(BaseModel):
 
 class PathMapping(BaseModel):
     plex: str  # path as Plex sees it, e.g. /volume1/video
-    local: str  # same folder as Directarr sees it, e.g. /media
+    local: str  # same folder as Nativarr sees it, e.g. /media
 
 
 class Settings(BaseModel):
@@ -74,7 +74,7 @@ def load() -> Settings:
             else:
                 _settings = Settings()
                 # First run: optionally start with a library from the environment.
-                default = os.environ.get("DIRECTARR_DEFAULT_LIBRARY")
+                default = os.environ.get("NATIVARR_DEFAULT_LIBRARY")
                 if default:
                     _settings.libraries.append(Library(path=default))
         return _settings

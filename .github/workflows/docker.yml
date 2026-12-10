@@ -5,6 +5,7 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -37,14 +38,14 @@ jobs:
           context: .
           platforms: linux/amd64
           load: true
-          tags: directarr:ci
+          tags: nativarr:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Test inside the image
         run: |
-          docker run --rm --entrypoint sh -v "$PWD/tests:/app/tests" directarr:ci -c '
+          docker run --rm --entrypoint sh -v "$PWD/tests:/app/tests" nativarr:ci -c '
             set -e
-            "$DIRECTARR_FFMPEG" -hide_banner -encoders | grep -E "hevc_(nvenc|vaapi|qsv)|libx265"
+            "$NATIVARR_FFMPEG" -hide_banner -encoders | grep -E "hevc_(nvenc|vaapi|qsv)|libx265"
             pip install -q pytest
             python -m pytest -q /app/tests'
 

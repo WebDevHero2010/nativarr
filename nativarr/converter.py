@@ -14,9 +14,9 @@ from typing import Any
 
 from . import config, db, plex, probe, scanner
 
-log = logging.getLogger("directarr.convert")
+log = logging.getLogger("nativarr.convert")
 
-FFMPEG = os.environ.get("DIRECTARR_FFMPEG", "ffmpeg")
+FFMPEG = os.environ.get("NATIVARR_FFMPEG", "ffmpeg")
 MP4_EXTS = {".mp4", ".m4v", ".mov"}
 KEEP_EXTS = MP4_EXTS | {".mkv"}
 # Fastest first when "Automatic" is chosen.
@@ -353,7 +353,7 @@ def replace_original(src: str, tmp: str, s: config.Settings) -> str:
     """Copy the new file next to the original, then swap it in atomically."""
     folder = os.path.dirname(src)
     final = os.path.splitext(src)[0] + os.path.splitext(tmp)[1]
-    staging = os.path.join(folder, f".directarr-{os.path.basename(final)}.part")
+    staging = os.path.join(folder, f".nativarr-{os.path.basename(final)}.part")
     shutil.copyfile(tmp, staging)
     st = os.stat(src)
     try:
