@@ -138,6 +138,10 @@ def analyze(info: dict[str, Any], profile: dict[str, Any], settings: Any = None)
         issues.append(_issue(INFO, "space", f"Could save about {_size(savings['bytes'])} as HEVC",
                              "Add to the convert queue"))
 
+    if info.get("deep"):
+        from .headers import findings  # imported here to avoid a circular import
+        issues += findings(info["deep"], info)
+
     issues.sort(key=lambda i: SEVERITY_RANK[i["severity"]])
     status = "ok"
     if any(i["severity"] == TRANSCODE for i in issues):

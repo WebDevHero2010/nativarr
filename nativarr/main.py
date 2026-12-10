@@ -15,7 +15,7 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, config, converter, db, plex, posters, profiles, renamer, scanner
+from . import __version__, analyze, config, converter, db, headers, plex, posters, profiles, renamer, scanner
 
 logging.basicConfig(level=os.environ.get("NATIVARR_LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -163,6 +163,25 @@ def recheck(fid: int):
         raise HTTPException(404, "File not found")
     st = os.stat(f["path"])
     scanner.scan_file(f["path"], f["library"], f["kind"], st.st_size, st.st_mtime)
+    return file_detail(fid)
+
+
+@app.post("/api/files/{fid}/deep-check")
+def deep_check(fid: int):
+    """Read the video's internal headers (tier, hidden Dolby Vision layers, HDR10+)."""
+    f = db.one("SELECT path, probe FROM files WHERE id=?", (fid,))
+    if not f or not os.path.exists(f["path"]):
+        raise HTTPException(404, "File not found")
+    result = headers.deep_check(f["path"])
+    if not result.get("ok"):
+        raise HTTPException(400, result.get("error", "Deep check failed"))
+    info = json.loads(f["probe"]) if f["probe"] else {}
+    info["deep"] = result
+    s = config.load()
+    a = analyze.analyze(info, profiles.get(s.device_profile), s)
+    db.execute("UPDATE files SET probe=?, analysis=?, status=?, savings=? WHERE id=?",
+               (json.dumps(info), json.dumps(a), a["status"],
+                a["savings"]["bytes"] if a["savings"]["candidate"] else 0, fid))
     return file_detail(fid)
 
 

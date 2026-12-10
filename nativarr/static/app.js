@@ -212,6 +212,15 @@ $("#queue-selected").addEventListener("click", () => run(async () => {
   selected.clear(); toast(`${r.added} added to the convert queue`); loadFiles();
 }));
 
+function deepHtml(d) {
+  const yes = (v) => (v ? "<b>Yes</b>" : "No");
+  return `<h4>Deep check <span class="muted" style="font-weight:400">(first ${d.frames} frames)</span></h4>
+    <div class="kv"><div>Tier</div><div>${d.tier === "High" ? "<b>High</b>" : "Main"}</div>
+    <div>Level</div><div>${esc(d.level)}</div><div>Coded size</div><div>${esc(d.coded_size)}</div>
+    <div>Hidden Dolby Vision</div><div>${yes(d.dolby_vision_rpu)}${d.dolby_vision_el ? " (with enhancement layer)" : ""}</div>
+    <div>HDR10+ / T.35 data</div><div>${yes(d.t35_metadata)}</div>
+    <div>NAL unit types</div><div class="muted">${esc(Object.entries(d.nal_types).map(([k, v]) => k + "×" + v).join(", "))}</div></div>`;
+}
 async function showDetail(id) {
   const f = await api("/api/files/" + id);
   const p = f.probe || {}, a = f.analysis || { issues: [] };
@@ -230,7 +239,13 @@ async function showDetail(id) {
     <div>Container</div><div>${esc(p.container)}</div><div>Video</div><div>${v}</div><div>Audio</div><div>${au}</div><div>Subtitles</div><div>${su}</div></div>
     <h4>Findings</h4>${a.issues.length ? a.issues.map((i) => `<div class="issue"><span class="pill ${i.severity}">${i.severity}</span><div>${esc(i.message)}<div class="muted">${esc(i.fix)}</div></div></div>`).join("") : '<p class="muted">Direct plays with no issues.</p>'}
     ${f.probe_error ? `<p class="muted">${esc(f.probe_error)}</p>` : ""}
-    <div class="row">${f.savings ? `<button class="primary" id="d-queue">Convert to HEVC</button>` : ""}<button id="d-recheck">Re-check this file</button></div>`;
+    ${p.deep ? deepHtml(p.deep) : ""}
+    <div class="row">${f.savings ? `<button class="primary" id="d-queue">Convert to HEVC</button>` : ""}<button id="d-recheck">Re-check this file</button>${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-deep">${p.deep ? "Run deep check again" : "Deep check"}</button>` : ""}</div>`;
+  $("#d-deep")?.addEventListener("click", () => run(async () => {
+    const b = $("#d-deep"); b.disabled = true; b.textContent = "Reading video headers…";
+    try { await api(`/api/files/${f.id}/deep-check`, { method: "POST" }); showDetail(f.id); }
+    catch (e) { b.disabled = false; b.textContent = "Deep check"; throw e; }
+  }));
   $("#d-recheck").addEventListener("click", () => run(async () => { $("#d-recheck").disabled = true; $("#d-recheck").textContent = "Checking…"; await api(`/api/files/${f.id}/recheck`, { method: "POST" }); showDetail(f.id); }));
   $("#d-queue")?.addEventListener("click", () => run(async () => { await api("/api/jobs", { method: "POST", body: { file_ids: [f.id] } }); toast("Added to the queue"); $("#detail").close(); }));
   $("#detail").showModal();
