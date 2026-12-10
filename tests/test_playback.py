@@ -83,3 +83,15 @@ def test_history(env, monkeypatch):
     assert events[1]["title"] == "Azkaban (2004)" and events[1]["user"] == "Marco"
     only = c.get("/api/playback?transcodes_only=true").json()["events"]
     assert len(only) == 1 and only[0]["current_status"] == "ok"
+
+
+def test_next_movie_in_same_app_session_is_recorded(env, monkeypatch):
+    movies = env / "media" / "Movies"
+    make_video(movies / "Chamber (2002)" / "Chamber (2002).mkv")
+    a = session("/volume1/Plex/Movies/Azkaban (2004)/Azkaban (2004).mkv", ("transcode", "transcode"))
+    b = session("/volume1/Plex/Movies/Chamber (2002)/Chamber (2002).mkv", ("transcode", "transcode"))
+    b["Metadata"][0]["ratingKey"] = "2"  # same Session id as the first movie, different item
+    setup(env, monkeypatch, [a, b])
+    assert playback.poll_once() == 1
+    assert playback.poll_once() == 1
+    assert db.one("SELECT COUNT(*) n FROM playback_events")["n"] == 2

@@ -91,7 +91,8 @@ def poll_once() -> int:
         if (player.get("state") or "") == "buffering" and not item.get("TranscodeSession"):
             continue  # too early to know; Plex may still fall back to a transcode
         video, audio = _decision(item)
-        session = (item.get("Session") or {}).get("id") or f"{item.get('ratingKey')}-{name}"
+        # The Plex app keeps one session id for everything played until it restarts, so the item is part of the key.
+        session = f"{(item.get('Session') or {}).get('id') or name}:{item.get('ratingKey')}"
         signature = f"{video}/{audio}"
         if _seen.get(session) == signature:
             continue
