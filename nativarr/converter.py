@@ -310,6 +310,8 @@ def _run_ffmpeg(cmd: list[str], job_id: int, duration: float, s: config.Settings
         if sep:
             report[key] = value
         if key == "progress":  # end of one progress block (about every half second)
+            # Kept for troubleshooting: shown in /api/status as worker.last_progress.
+            state["last_progress"] = {k: report.get(k) for k in ("frame", "fps", "out_time_us", "out_time", "speed")}
             if time.time() - last_write > PROGRESS_EVERY or value == "end":
                 last_write = time.time()
                 pct, speed = progress_from(report, duration, fps)
@@ -331,11 +333,14 @@ def _run_ffmpeg(cmd: list[str], job_id: int, duration: float, s: config.Settings
                 proc.send_signal(signal.SIGSTOP)
                 stopped = True
                 state["detail"] = reason + " (encode paused)"
+                db.execute("UPDATE jobs SET message=? WHERE id=?",
+                           (f"Paused: {reason.replace('Waiting: ', '')}. Continues by itself afterwards.", job_id))
                 while _blocked(s) and job_id not in _cancel and "schedule" not in (_blocked(s) or ""):
                     time.sleep(15)
                 proc.send_signal(signal.SIGCONT)
                 stopped = False
                 state["detail"] = ""
+                db.execute("UPDATE jobs SET message=NULL WHERE id=?", (job_id,))
     proc.wait()
     return proc.returncode, "\n".join(stderr_tail[-5:])
 

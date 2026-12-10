@@ -398,6 +398,23 @@ function renderWorker(w) {
   $("#pause-btn").dataset.paused = w.paused ? "1" : "";
   if (w.status === "running") loadJobs(true);
 }
+function jobResult(j) {
+  const msg = esc(j.message || "");
+  if (j.status === "done" && j.kind !== "repair" && j.old_size && j.new_size) {
+    const saved = j.old_size - j.new_size, pct = Math.round((saved / j.old_size) * 100);
+    return `<div><b>${gb(j.old_size)}</b> → <b style="color:var(--ok)">${gb(j.new_size)}</b></div>
+      <div class="muted" style="font-size:12px">Saved ${gb(saved)} · ${pct}% smaller</div>`;
+  }
+  if (j.status === "skipped" && j.old_size && j.new_size) {
+    return `<div>${gb(j.old_size)} → ${gb(j.new_size)}</div><div class="muted" style="font-size:12px">${msg}</div>`;
+  }
+  if (j.status === "running") {
+    if (msg.startsWith("Paused")) return `<span class="pill warning">Paused</span> <span class="muted" style="font-size:12px">${msg.replace(/^Paused: /, "")}</span>`;
+    return `<div>${j.old_size ? gb(j.old_size) : ""}</div>${msg ? `<div class="muted" style="font-size:12px">${msg}</div>` : ""}`;
+  }
+  if (j.status === "queued") return j.old_size ? `<span class="muted">${gb(j.old_size)}</span>` : "";
+  return msg;
+}
 let jobsLoading = false;
 async function loadJobs(quiet) {
   if (jobsLoading) return; jobsLoading = true;
@@ -407,7 +424,7 @@ async function loadJobs(quiet) {
       <td class="name"><div class="f">${esc(j.path.split("/").pop())}</div><div class="d">${j.kind === "repair" ? "Repair (no re-encode)" : "Convert to HEVC"}</div></td>
       <td><span class="pill ${j.status}">${j.status}</span></td>
       <td>${j.status === "running" ? `<div class="bar"><div style="width:${j.progress}%"></div></div><span class="muted">${j.progress.toFixed(0)}%</span>` : ""}</td>
-      <td>${esc(j.message || (j.old_size ? gb(j.old_size) : ""))}</td>
+      <td>${jobResult(j)}</td>
       <td>${j.status === "queued" || j.status === "running" ? `<button class="small cancel" data-id="${j.id}">Cancel</button>` : ""}</td></tr>`).join("")
       || `<tr><td colspan="5" class="muted">The queue is empty. Pick files in Library, or queue every candidate above.</td></tr>`;
     $$("#job-table .cancel").forEach((b) => b.addEventListener("click", () => run(async () => { await api(`/api/jobs/${b.dataset.id}/cancel`, { method: "POST" }); loadJobs(); })));
