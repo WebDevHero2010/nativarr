@@ -27,6 +27,7 @@ STATIC = Path(__file__).parent / "static"
 USER = os.environ.get("NATIVARR_USERNAME", "")
 PASSWORD = os.environ.get("NATIVARR_PASSWORD", "")
 TOKEN_MASK = "••••••••"
+HDR_NAMES = {"hdr10": "HDR10", "hlg": "HLG", "dolby_vision": "Dolby Vision"}
 
 app = FastAPI(title="Nativarr", version=__version__)
 
@@ -146,9 +147,9 @@ def files(status: str = "", q: str = "", issue: str = "", candidates: bool = Fal
             "size": r["size"], "status": r["status"], "savings": r["savings"],
             "error": probe.explain(r["probe_error"]), "ignored": bool(r["ignored"]),
             "codec": v.get("codec"),
-            "video": f"{(v.get('codec') or '?').upper()} {v.get('height') or ''}p"
-                     + (f" {v['hdr'].replace('_', ' ').upper()}" if v.get("hdr") else ""),
-            "audio": ", ".join(sorted({(a.get("codec") or "?").upper() for a in p.get("audio") or []})),
+            "video": "—" if not v else f"{probe.codec_name(v.get('codec'))} {v.get('height') or ''}p"
+                     + (f" {HDR_NAMES.get(v['hdr'], v['hdr'])}" if v.get("hdr") else ""),
+            "audio": ", ".join(sorted({probe.codec_name(a.get("codec")) for a in p.get("audio") or []})),
             "issues": a["issues"],
         })
     return {"total": total, "items": items}

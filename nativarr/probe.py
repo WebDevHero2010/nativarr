@@ -13,6 +13,28 @@ class ProbeError(Exception):
     pass
 
 
+CODEC_NAMES = {
+    "h264": "H.264", "hevc": "HEVC", "av1": "AV1", "vp9": "VP9", "vp8": "VP8", "mpeg4": "MPEG-4",
+    "mpeg2video": "MPEG-2", "mpeg1video": "MPEG-1", "vc1": "VC-1", "msmpeg4v3": "DivX 3", "wmv3": "WMV 9",
+    "aac": "AAC", "ac3": "AC3", "eac3": "E-AC3", "dts": "DTS", "truehd": "TrueHD", "flac": "FLAC", "opus": "Opus",
+    "mp3": "MP3", "mp2": "MP2", "vorbis": "Vorbis", "alac": "ALAC", "wmapro": "WMA Pro", "wmav2": "WMA",
+    "pcm_s16le": "PCM", "pcm_s24le": "PCM", "pcm_bluray": "PCM",
+    "subrip": "SRT", "hdmv_pgs_subtitle": "PGS", "dvd_subtitle": "VobSub", "ass": "ASS", "ssa": "SSA",
+    "mov_text": "MP4 text", "webvtt": "WebVTT", "eia_608": "CEA-608",
+}
+CONTAINER_NAMES = {"matroska": "MKV", "matroska,webm": "MKV", "mov,mp4,m4a,3gp,3g2,mj2": "MP4", "mp4": "MP4",
+                   "avi": "AVI", "mpegts": "MPEG-TS", "asf": "WMV", "mpeg": "MPEG-PS", "flv": "FLV", "webm": "WebM"}
+
+
+def codec_name(codec: str | None) -> str:
+    """'h264' -> 'H.264', 'subrip' -> 'SRT' and so on; unknown codecs are shown in capitals."""
+    return CODEC_NAMES.get(codec or "", (codec or "?").upper())
+
+
+def container_name(fmt: str | None) -> str:
+    return CONTAINER_NAMES.get(fmt or "", (fmt or "?").split(",")[0].upper())
+
+
 FRIENDLY_ERRORS = [
     ("moov atom not found", "Incomplete MP4: the download or copy didn't finish"),
     ("EBML header parsing failed", "Damaged MKV: the start of the file is missing or corrupt"),

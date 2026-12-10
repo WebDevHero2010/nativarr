@@ -15,7 +15,7 @@ services:
       # - NATIVARR_USERNAME=admin     # optional login for the web page
       # - NATIVARR_PASSWORD=change-me
     devices:
-      - /dev/dri:/dev/dri  # Intel Quick Sync (remove on NAS models without an Intel GPU)
+      - /dev/dri:/dev/dri  # Intel or AMD GPU for fast conversions (remove if the machine has none)
     volumes:
       - /volume1/docker/nativarr/config:/config
       - /volume1/docker/nativarr/cache:/cache    # temporary files while converting; needs free space

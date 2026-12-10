@@ -3,6 +3,15 @@ const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const gb = (b) => (b >= 1e12 ? (b / 1e12).toFixed(2) + " TB" : b >= 1e9 ? (b / 1e9).toFixed(1) + " GB" : (b / 1e6).toFixed(0) + " MB");
+// Friendly names for ffmpeg's codec and container names (kept in step with probe.py).
+const CODEC = { h264: "H.264", hevc: "HEVC", av1: "AV1", vp9: "VP9", vp8: "VP8", mpeg4: "MPEG-4", mpeg2video: "MPEG-2",
+  vc1: "VC-1", msmpeg4v3: "DivX 3", wmv3: "WMV 9", aac: "AAC", ac3: "AC3", eac3: "E-AC3", dts: "DTS", truehd: "TrueHD",
+  flac: "FLAC", opus: "Opus", mp3: "MP3", mp2: "MP2", vorbis: "Vorbis", alac: "ALAC", pcm_s16le: "PCM", pcm_s24le: "PCM",
+  subrip: "SRT", hdmv_pgs_subtitle: "PGS", dvd_subtitle: "VobSub", ass: "ASS", ssa: "SSA", mov_text: "MP4 text", webvtt: "WebVTT" };
+const codecName = (c) => CODEC[c] || (c || "?").toUpperCase();
+const CONTAINER = { "matroska,webm": "MKV", "mov,mp4,m4a,3gp,3g2,mj2": "MP4", avi: "AVI", mpegts: "MPEG-TS", asf: "WMV" };
+const containerName = (c) => CONTAINER[c] || (c || "?").split(",")[0].toUpperCase();
+const HDR = { hdr10: "HDR10", hlg: "HLG", dolby_vision: "Dolby Vision" };
 const STATUS_LABEL = { ok: "Direct play", warning: "Warning", transcode: "Transcode", error: "Unreadable" };
 
 async function api(path, opts = {}) {
@@ -313,18 +322,19 @@ async function showDetail(id) {
   const f = await api("/api/files/" + id);
   const p = f.probe || {}, a = f.analysis || { issues: [] };
   const v = (p.video || []).map((x) => {
-    const bits = [`${(x.codec || "?").toUpperCase()}${x.profile ? " " + x.profile : ""}${x.level ? " · Level " + x.level : ""}`,
+    const bits = [`${codecName(x.codec)}${x.profile ? " " + x.profile : ""}${x.level ? " · Level " + x.level : ""}`,
       `${x.width}×${x.height}${x.fps ? " · " + x.fps + " fps" : ""}${x.interlaced ? " · interlaced" : ""}`,
-      `${x.bit_depth}-bit ${x.pix_fmt || ""}${x.hdr ? " · " + x.hdr.replace("_", " ").toUpperCase() : ""}${x.dv_profile ? " profile " + x.dv_profile : ""}`];
+      `${x.bit_depth}-bit ${x.pix_fmt || ""}${x.hdr ? " · " + (HDR[x.hdr] || x.hdr) : ""}${x.dv_profile ? " profile " + x.dv_profile : ""}`];
     if (x.bitrate) bits.push((x.bitrate / 1e6).toFixed(1) + " Mbps");
     return bits.map(esc).join("<br>");
   }).join("<br>");
-  const au = (p.audio || []).map((x) => `${esc(x.language)}: ${esc(x.profile || x.codec)} ${x.channels}ch${x.default ? " (default)" : ""}`).join("<br>") || "None";
-  const su = (p.subtitles || []).map((x) => `${esc(x.language)}: ${esc(x.codec)}${x.forced ? " (forced)" : ""}`).join("<br>") || "None";
+  const ch = (n) => ({ 1: "mono", 2: "stereo", 6: "5.1", 8: "7.1" }[n] || `${n} channels`);
+  const au = (p.audio || []).map((x) => `${esc(x.language)}: ${esc(x.profile && x.profile !== "LC" ? x.profile : codecName(x.codec))} ${ch(x.channels)}${x.default ? " (default)" : ""}`).join("<br>") || "None";
+  const su = (p.subtitles || []).map((x) => `${esc(x.language)}: ${esc(codecName(x.codec))}${x.forced ? " (forced)" : ""}`).join("<br>") || "None";
   $("#detail-body").innerHTML = `<div class="detail-head"><div class="poster big">${posterImg(f.id)}</div><h3 style="word-break:break-word">${esc(f.path.split("/").pop())}</h3></div>
     <div class="kv"><div>Folder</div><div>${esc(f.path.split("/").slice(0, -1).join("/"))}</div>
     <div>Size</div><div>${gb(f.size)}${p.duration ? " · " + Math.round(p.duration / 60) + " min" : ""}${p.bitrate ? " · " + (p.bitrate / 1e6).toFixed(1) + " Mbps" : ""}</div>
-    ${f.probe ? `<div>Container</div><div>${esc(p.container)}</div><div>Video</div><div>${v}</div><div>Audio</div><div>${au}</div><div>Subtitles</div><div>${su}</div>` : ""}</div>
+    ${f.probe ? `<div>Container</div><div>${esc(containerName(p.container))}</div><div>Video</div><div>${v}</div><div>Audio</div><div>${au}</div><div>Subtitles</div><div>${su}</div>` : ""}</div>
     ${!f.probe ? "" : `<h4>Findings</h4>`}${!f.probe ? "" : a.issues.length ? a.issues.map((i) => `<div class="issue"><span class="pill ${i.severity}">${i.severity}</span><div>${esc(i.message)}<div class="muted">${esc(i.fix)}</div></div></div>`).join("") : '<p class="muted">Direct plays with no issues.</p>'}
     ${f.probe_error ? `<div class="error-box"><b>Couldn't read this file:</b> ${esc(f.error_explained)}<div class="muted" style="font-size:12px;margin-top:4px">ffmpeg said: ${esc(f.probe_error)}</div><div class="muted" style="font-size:12px;margin-top:4px">Fix it by replacing the file (for example, download it again), or ignore or delete it below.</div></div>` : ""}
     ${f.ignored ? `<p class="muted">This file is <b>ignored</b>: it's left out of reports, counts, conversions and scans.</p>` : ""}

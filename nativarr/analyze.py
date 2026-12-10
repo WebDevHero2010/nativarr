@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from .probe import codec_name, container_name
+
 # Severity order, worst first.
 TRANSCODE = "transcode"  # the device can't play it as is; Plex will transcode
 WARNING = "warning"  # plays, but with a caveat (lower quality, possible burn-in, buffering)
@@ -37,10 +39,10 @@ def analyze(info: dict[str, Any], profile: dict[str, Any], settings: Any = None)
     container = _container(info.get("container", ""))
 
     if container not in profile.get("containers", []):
-        issues.append(_issue(TRANSCODE, "container", f"{container or 'Unknown'} container isn't supported",
+        issues.append(_issue(TRANSCODE, "container", f"{container_name(container) if container else 'Unknown'} container isn't supported",
                              "Remux to MKV (no quality loss)"))
     elif container in profile.get("legacy_containers", []):
-        issues.append(_issue(INFO, "container", f"Older {container.upper()} container",
+        issues.append(_issue(INFO, "container", f"Older {container_name(container)} container",
                              "Remux to MKV for better seeking and track support"))
 
     videos = info.get("video") or []
@@ -52,9 +54,9 @@ def analyze(info: dict[str, Any], profile: dict[str, Any], settings: Any = None)
             issues.append(_issue(TRANSCODE, "video", "AV1 video: this device has no AV1 hardware decoder",
                                  "Re-encode to HEVC"))
         elif codec not in vp.get("codecs", []):
-            issues.append(_issue(TRANSCODE, "video", f"{codec} video isn't supported", "Re-encode to HEVC"))
+            issues.append(_issue(TRANSCODE, "video", f"{codec_name(codec)} video isn't supported", "Re-encode to HEVC"))
         elif codec in vp.get("legacy_codecs", []):
-            issues.append(_issue(INFO, "video", f"Legacy {codec} video", "Re-encode to HEVC to save space"))
+            issues.append(_issue(INFO, "video", f"Older {codec_name(codec)} video", "Re-encode to HEVC to save space"))
 
         if codec == "h264" and v.get("bit_depth", 8) > vp.get("h264_max_bit_depth", 8):
             issues.append(_issue(TRANSCODE, "video", "10-bit H.264 (Hi10P) has no hardware decoding",
@@ -66,7 +68,7 @@ def analyze(info: dict[str, Any], profile: dict[str, Any], settings: Any = None)
         max_level = vp.get(f"{codec}_max_level")
         if level and max_level and level > max_level + 0.01:
             issues.append(_issue(TRANSCODE, "video",
-                                 f"{codec.upper()} level {level:g} is above what the device can decode (max {max_level:g})",
+                                 f"{codec_name(codec)} level {level:g} is above what the device can decode (max {max_level:g})",
                                  "Re-encode, or remux with the level corrected if the file is mislabeled"))
         from .probe import chroma
         c = chroma(v.get("pix_fmt"))
@@ -100,11 +102,11 @@ def analyze(info: dict[str, Any], profile: dict[str, Any], settings: Any = None)
     if audio:
         bad = [a for a in audio if a.get("codec") not in ok_audio]
         if len(bad) == len(audio):
-            names = ", ".join(sorted({a.get("codec") or "?" for a in bad}))
+            names = ", ".join(sorted({codec_name(a.get("codec")) for a in bad}))
             issues.append(_issue(TRANSCODE, "audio", f"No playable audio track ({names})",
                                  "Add an AC3 or AAC track"))
         elif bad:
-            names = ", ".join(sorted({a.get("codec") or "?" for a in bad}))
+            names = ", ".join(sorted({codec_name(a.get("codec")) for a in bad}))
             sev = WARNING if bad[0] is audio[0] or any(a.get("default") for a in bad) else INFO
             issues.append(_issue(sev, "audio", f"Some audio tracks need transcoding ({names})",
                                  "Make a supported track the default"))
@@ -116,12 +118,12 @@ def analyze(info: dict[str, Any], profile: dict[str, Any], settings: Any = None)
         c = s.get("codec")
         if c in sp.get("may_burn_in", []):
             issues.append(_issue(WARNING, "subtitles",
-                                 f"Styled {c.upper()} subtitles ({s.get('language')}) may be burned in, forcing a transcode",
+                                 f"Styled {codec_name(c)} subtitles ({s.get('language')}) may be burned in, forcing a transcode",
                                  "Convert to SRT if styling isn't needed"))
             break
         if c not in sp.get("codecs", []) and c not in sp.get("may_burn_in", []):
             issues.append(_issue(WARNING, "subtitles",
-                                 f"{c} subtitles ({s.get('language')}) will be burned in when turned on",
+                                 f"{codec_name(c)} subtitles ({s.get('language')}) will be burned in when turned on",
                                  "Convert to SRT"))
             break
 
@@ -170,7 +172,7 @@ def estimate_savings(info: dict[str, Any], settings: Any = None) -> dict[str, An
     v = videos[0]
     codec = v.get("codec")
     if codec not in SHRINKABLE:
-        return {**no, "reason": f"Already {codec}" if codec else "Unknown codec"}
+        return {**no, "reason": f"Already {codec_name(codec)}" if codec else "Unknown codec"}
     size = info.get("size") or 0
     if size < min_size:
         return {**no, "reason": "Below minimum size"}
@@ -183,4 +185,4 @@ def estimate_savings(info: dict[str, Any], settings: Any = None) -> dict[str, An
         return {**no, "reason": "Already low bitrate"}
     video_bytes = video_bps / 8 * duration if duration else size * 0.85
     est = int(min(video_bytes, size) * HEVC_SAVINGS.get(codec, 0.4))
-    return {"candidate": est > 0, "bytes": est, "reason": f"{codec} to HEVC"}
+    return {"candidate": est > 0, "bytes": est, "reason": f"{codec_name(codec)} to HEVC"}
