@@ -343,7 +343,8 @@ def add_jobs(data: dict = Body(...)):
     ids = [int(i) for i in data.get("file_ids", [])]
     if data.get("all_candidates"):
         ids = [r["id"] for r in db.rows("SELECT id FROM files WHERE savings > 0 ORDER BY savings DESC")]
-    return {"added": converter.enqueue(ids)}
+    kind = "repair" if data.get("kind") == "repair" else "convert"
+    return {"added": converter.enqueue(ids, kind)}
 
 
 @app.post("/api/jobs/{jid}/cancel")

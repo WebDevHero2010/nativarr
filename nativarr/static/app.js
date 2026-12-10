@@ -241,7 +241,12 @@ async function showDetail(id) {
     <h4>Findings</h4>${a.issues.length ? a.issues.map((i) => `<div class="issue"><span class="pill ${i.severity}">${i.severity}</span><div>${esc(i.message)}<div class="muted">${esc(i.fix)}</div></div></div>`).join("") : '<p class="muted">Direct plays with no issues.</p>'}
     ${f.probe_error ? `<p class="muted">${esc(f.probe_error)}</p>` : ""}
     ${p.deep ? deepHtml(p.deep) : ""}
-    <div class="row">${f.savings ? `<button class="primary" id="d-queue">Convert to HEVC</button>` : ""}<button id="d-recheck">Re-check this file</button><button id="d-clip" title="Copies the first 10 minutes with rebuilt headers and simple audio, so you can test it on your TV">Make test clip</button>${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-deep">${p.deep ? "Run deep check again" : "Deep check"}</button>` : ""}</div>`;
+    <div class="row">${f.savings ? `<button class="primary" id="d-queue">Convert to HEVC</button>` : ""}<button id="d-recheck">Re-check this file</button>${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-repair" title="Rebuilds the video's stream headers without re-encoding. Fast and lossless.">Repair</button>` : ""}<button id="d-clip" title="Copies the first 10 minutes with rebuilt headers and simple audio, so you can test it on your TV">Make test clip</button>${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-deep">${p.deep ? "Run deep check again" : "Deep check"}</button>` : ""}</div>`;
+  $("#d-repair")?.addEventListener("click", () => run(async () => {
+    if (!confirm("Repair this file? Nativarr copies the whole movie with the video stream headers rebuilt (nothing is re-encoded), checks the copy, then replaces the original. This runs right away and takes a few minutes for a large file.")) return;
+    await api("/api/jobs", { method: "POST", body: { file_ids: [f.id], kind: "repair" } });
+    toast("Repair queued. Follow it on the Convert page."); $("#detail").close();
+  }));
   $("#d-clip").addEventListener("click", () => run(async () => {
     const b = $("#d-clip"); b.disabled = true; b.textContent = "Making test clip…";
     try {
@@ -319,7 +324,7 @@ async function loadJobs(quiet) {
   try {
     const jobs = await api("/api/jobs");
     $("#job-table tbody").innerHTML = jobs.map((j) => `<tr>
-      <td class="name"><div class="f">${esc(j.path.split("/").pop())}</div></td>
+      <td class="name"><div class="f">${esc(j.path.split("/").pop())}</div><div class="d">${j.kind === "repair" ? "Repair (no re-encode)" : "Convert to HEVC"}</div></td>
       <td><span class="pill ${j.status}">${j.status}</span></td>
       <td>${j.status === "running" ? `<div class="bar"><div style="width:${j.progress}%"></div></div><span class="muted">${j.progress.toFixed(0)}%</span>` : ""}</td>
       <td>${esc(j.message || (j.old_size ? gb(j.old_size) : ""))}</td>

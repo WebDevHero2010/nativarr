@@ -95,6 +95,9 @@ def init() -> None:
         cols = {r[1] for r in c.execute("PRAGMA table_info(files)")}
         if "no_convert" not in cols:  # databases from early builds
             c.execute("ALTER TABLE files ADD COLUMN no_convert INTEGER DEFAULT 0")
+        jcols = {r[1] for r in c.execute("PRAGMA table_info(jobs)")}
+        if "kind" not in jcols:
+            c.execute("ALTER TABLE jobs ADD COLUMN kind TEXT DEFAULT 'convert'")
         # Jobs that were running when the app stopped go back to the queue.
         c.execute("UPDATE jobs SET status='queued', progress=0 WHERE status='running'")
 

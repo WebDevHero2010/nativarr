@@ -66,6 +66,11 @@ def findings(h: dict[str, Any], probe_info: dict[str, Any]) -> list[dict[str, st
         out.append({"severity": "warning", "category": "hdr",
                     "message": "Hidden Dolby Vision metadata in a file labeled HDR10",
                     "fix": "Remove the Dolby Vision metadata, or label it properly as profile 8"})
+    nals = {int(k): v for k, v in (h.get("nal_types") or {}).items()}  # keys are strings after saving
+    if nals.get(35):
+        out.append({"severity": "info", "category": "video",
+                    "message": "Blu-ray style stream (frame delimiters, repeated headers)",
+                    "fix": "If it won't direct play on the Shield, try Make test clip, then Repair"})
     if h["t35_metadata"]:
         out.append({"severity": "info", "category": "hdr", "message": "HDR10+ or caption metadata embedded",
                     "fix": "Usually harmless"})

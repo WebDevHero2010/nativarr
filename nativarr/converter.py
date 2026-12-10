@@ -166,7 +166,18 @@ def build_commands(src: str, dst: str, encoder: str, s: config.Settings, info: d
 
 # ---------------------------------------------------------------- queue
 
-def enqueue(file_ids: list[int]) -> int:
+def repair_commands(src: str, dst: str, info: dict) -> list[list[str]]:
+    """Copy everything as is, but rebuild the HEVC stream headers and drop access unit delimiters.
+    No re-encoding, so it's fast and lossless."""
+    is_mp4 = os.path.splitext(dst)[1].lower() in MP4_EXTS
+    maps = ["-map", "0:v:0", "-map", "0:a?", "-map", "0:s?"] + ([] if is_mp4 else ["-map", "0:t?"])
+    cmd = [FFMPEG, "-hide_banner", "-nostdin", "-y", "-v", "error", "-i", src, *maps, "-c", "copy",
+           "-bsf:v:0", "hevc_metadata=aud=remove", "-map_metadata", "0", "-map_chapters", "0"]
+    cmd += ["-tag:v", "hvc1", "-movflags", "+faststart"] if is_mp4 else ["-max_muxing_queue_size", "4096"]
+    return [cmd + ["-progress", "pipe:1", "-nostats", dst]]
+
+
+def enqueue(file_ids: list[int], kind: str = "convert") -> int:
     added = 0
     for fid in file_ids:
         f = db.one("SELECT id, path, size FROM files WHERE id=?", (fid,))
@@ -174,8 +185,8 @@ def enqueue(file_ids: list[int]) -> int:
             continue
         if db.one("SELECT id FROM jobs WHERE file_id=? AND status IN ('queued','running')", (fid,)):
             continue
-        db.execute("INSERT INTO jobs (file_id, path, status, old_size, created_at) VALUES (?,?, 'queued', ?, ?)",
-                   (fid, f["path"], f["size"], db.now()))
+        db.execute("INSERT INTO jobs (file_id, path, status, old_size, created_at, kind) VALUES (?,?, 'queued', ?, ?, ?)",
+                   (fid, f["path"], f["size"], db.now(), kind))
         added += 1
     _wake.set()
     return added
@@ -209,10 +220,11 @@ def in_window(s: config.Settings, now: datetime | None = None) -> bool:
     return start <= t < end if start < end else (t >= start or t < end)
 
 
-def _blocked(s: config.Settings) -> str | None:
+def _blocked(s: config.Settings, job: dict | None = None) -> str | None:
     if state["paused"]:
         return "Paused"
-    if not in_window(s):
+    repair = bool(job and job.get("kind") == "repair")  # repairs are quick copies, so they skip the schedule
+    if not repair and not in_window(s):
         return f"Waiting for schedule ({s.schedule_start}–{s.schedule_end})"
     if s.pause_when_streaming and plex.configured(s) and plex.active_streams(s) > 0:
         return "Waiting: someone is watching Plex"
@@ -294,13 +306,18 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
     except probe.ProbeError as e:
         return finish("failed", str(e))
 
-    encoder = choose_encoder(s)
+    repair = job.get("kind") == "repair"
+    if repair and (info.get("video") or [{}])[0].get("codec") != "hevc":
+        return finish("failed", "Repair only works on HEVC video")
+    encoder = "copy (repair)" if repair else choose_encoder(s)
     db.execute("UPDATE jobs SET encoder=? WHERE id=?", (encoder, jid))
     config.CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = str(config.CACHE_DIR / f"job-{jid}{output_ext(src)}")
+    ext = os.path.splitext(src)[1].lower() if repair and os.path.splitext(src)[1].lower() in KEEP_EXTS else output_ext(src)
+    tmp = str(config.CACHE_DIR / f"job-{jid}{ext}")
     err = "ffmpeg failed"
     ok = False
-    for cmd in build_commands(src, tmp, encoder, s, info):
+    commands = repair_commands(src, tmp, info) if repair else build_commands(src, tmp, encoder, s, info)
+    for cmd in commands:
         log.info("Encoding %s with %s", src, encoder)
         code, err = _run_ffmpeg(cmd, jid, info.get("duration") or 0, s)
         if jid in _cancel:
@@ -321,7 +338,7 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
         return finish("failed", "Check failed: " + problem)
 
     old_size, new_size = os.path.getsize(src), os.path.getsize(tmp)
-    if new_size > old_size * (1 - s.min_savings_percent / 100):
+    if not repair and new_size > old_size * (1 - s.min_savings_percent / 100):
         _cleanup(tmp)
         db.execute("UPDATE files SET no_convert=1, savings=0 WHERE id=?", (job["file_id"],))
         scanner.reanalyze_all()
@@ -342,7 +359,10 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
         plex.refresh(lib.plex_section, os.path.dirname(final))
     if final != src:
         db.execute("UPDATE jobs SET path=? WHERE id=?", (final, jid))
-    finish("done", f"Saved {_human(old_size - new_size)} ({100 - new_size * 100 / old_size:.0f}%)", new_size)
+    if repair:
+        finish("done", "Repaired: stream headers rebuilt, nothing re-encoded", new_size)
+    else:
+        finish("done", f"Saved {_human(old_size - new_size)} ({100 - new_size * 100 / old_size:.0f}%)", new_size)
 
 
 def _human(n: float) -> str:
@@ -383,13 +403,14 @@ def worker_loop() -> None:
     while True:
         s = config.load()
         state["encoder"] = choose_encoder(s)
-        job = db.one("SELECT * FROM jobs WHERE status='queued' ORDER BY id LIMIT 1")
+        job = db.one("SELECT * FROM jobs WHERE status='queued' "
+                     "ORDER BY CASE kind WHEN 'repair' THEN 0 ELSE 1 END, id LIMIT 1")
         if not job:
             state.update(status="idle", detail="", job_id=None)
             _wake.wait(60)
             _wake.clear()
             continue
-        reason = _blocked(s)
+        reason = _blocked(s, job)
         if reason:
             state.update(status="waiting", detail=reason, job_id=None)
             _wake.wait(60)

@@ -103,3 +103,26 @@ def test_stopping_while_listing_keeps_known_files(env, monkeypatch):
     scanner.run_scan()
     assert db.one("SELECT COUNT(*) n FROM files")["n"] == 2  # an incomplete listing must not delete anything
     assert scanner.state["last_result"]["stopped"] and not scanner.state["running"]
+
+
+def test_repair_rebuilds_headers(env):
+    from nativarr import config, converter, db, headers, scanner
+    movies, s = setup_library(env, {"Goblet (2005)/Goblet (2005).mkv": {
+        "vcodec": "libx265", "size": "640x272", "subs": "srt",
+        "extra": ["-x265-params", "log-level=error:aud=1:repeat-headers=1"]}})
+    config.save(s.model_copy(update={"schedule_enabled": True, "schedule_start": "00:00", "schedule_end": "00:01"}))
+    scanner.run_scan()
+    path = str(movies / "Goblet (2005)" / "Goblet (2005).mkv")
+    assert 35 in headers.deep_check(path, frames=10)["nal_types"]
+    fid = db.one("SELECT id FROM files")["id"]
+    converter.enqueue([fid], "repair")
+    job = db.one("SELECT * FROM jobs")
+    assert converter._blocked(config.load(), job) is None  # repairs ignore the convert schedule
+    converter.process(job, config.load())
+    job = db.one("SELECT * FROM jobs")
+    assert job["status"] == "done", job
+    h = headers.deep_check(path, frames=10)
+    assert 35 not in h["nal_types"]
+    from nativarr import probe
+    out = probe.probe(path)
+    assert len(out["audio"]) == 1 and len(out["subtitles"]) == 1
