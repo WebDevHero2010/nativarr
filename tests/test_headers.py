@@ -55,3 +55,43 @@ def test_test_clip(env):
     scanner.run_scan()
     assert db.one("SELECT COUNT(*) n FROM files")["n"] == 1  # test clips are not added to the library
     assert testclip.delete_all(str(movies)) == 1
+
+
+def _trace(extra_level, stream_level):
+    t = "[trace_headers @ 0x1] Extradata\n"
+    t += "[trace_headers @ 0x1] Sequence Parameter Set\n"
+    t += f"[trace_headers @ 0x1] 136         general_level_idc        10011001 = {extra_level}\n"
+    t += "[trace_headers @ 0x1] 50          general_tier_flag        0 = 0\n"
+    t += "[trace_headers @ 0x1] Packet: 100 bytes, key frame, pts 0.\n"
+    t += "[trace_headers @ 0x1] Sequence Parameter Set\n"
+    t += f"[trace_headers @ 0x1] 136         general_level_idc        10011001 = {stream_level}\n"
+    t += "[trace_headers @ 0x1] 50          general_tier_flag        0 = 0\n"
+    return t
+
+
+def test_header_mismatch_detection():
+    same = headers.parse_trace(_trace(153, 153))
+    assert headers.compare_params(same["params"]) == []
+    diff = headers.parse_trace(_trace(153, 150))
+    out = headers.compare_params(diff["params"])
+    assert out and "general_level_idc 153→150" in out[0]
+    f = headers.findings({"ok": True, "tier": "Main", "dolby_vision_rpu": False, "dolby_vision_el": False,
+                          "t35_metadata": False, "header_mismatch": out, "nal_types": {}}, {"video": [{}]})
+    assert any(i["severity"] == "warning" and "don't match" in i["message"] for i in f)
+
+
+def test_bulk_deep_check(env):
+    from nativarr import config, db, scanner
+    movies = env / "media" / "Movies"
+    make_video(movies / "Wide (2005)" / "Wide (2005).mkv", vcodec="libx265", size="3840x1600", seconds=1,
+               extra=["-x265-params", "log-level=error:aud=1:repeat-headers=1", "-preset", "ultrafast"])
+    make_video(movies / "Small (2001)" / "Small (2001).mkv")
+    config.save(config.Settings(libraries=[config.Library(path=str(movies))]))
+    scanner.run_scan()
+    headers.run_bulk("4k")
+    assert headers.bulk["total"] == 1 and headers.bulk["done"] == 1 and headers.bulk["found"] == 1
+    import json
+    wide = [json.loads(r["probe"]) for r in db.rows("SELECT path, probe FROM files") if "Wide" in r["path"]][0]
+    assert wide["deep"]["delimiters"]
+    headers.run_bulk("4k")  # already checked files are skipped
+    assert headers.bulk["total"] == 0

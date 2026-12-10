@@ -51,6 +51,13 @@
       <div class="scan-current muted" id="scan-current"></div>
       <p class="muted small-note">You can leave this page or close the browser. The scan keeps running on the NAS, and results appear as files are checked.</p>
     </div>
+    <div id="plex-warning" class="card warn-card hidden"></div>
+    <div id="deep-card" class="card scan-card hidden">
+      <div class="scan-head"><h3 id="deep-title">Deep checking 4K files</h3><button id="deep-stop" class="small">Stop</button></div>
+      <div class="bigbar" style="margin-top:12px"><div id="deep-fill"></div></div>
+      <div class="scan-nums"><span id="deep-pct" class="pct"></span><span id="deep-count"></span></div>
+      <div class="scan-current muted" id="deep-current"></div>
+    </div>
     <div id="scan-done" class="card scan-done hidden">
       <span id="scan-done-text"></span>
       <button id="scan-done-close" class="small">Dismiss</button>
@@ -59,6 +66,7 @@
     <div class="row">
       <button id="scan-btn" class="primary">Scan library</button>
       <button id="full-scan-btn">Full rescan</button>
+      <button id="deep-all-btn" title="Reads the video headers of every 4K HEVC file to find ones the Shield may refuse">Deep check 4K files</button>
     </div>
     <div class="card">
       <h3>What will cause transcoding on <span id="profile-name">your device</span></h3>
@@ -86,6 +94,7 @@
     </div>
     <div class="row">
       <button id="queue-selected" class="primary" disabled>Convert selected</button>
+      <button id="repair-selected" disabled title="Rebuild the video stream headers of the selected HEVC files (no re-encode)">Repair selected</button>
       <span id="lib-count" class="muted"></span>
     </div>
     <div class="table-wrap">
@@ -168,6 +177,7 @@
         <div class="row">
           <button type="button" id="add-map">Add mapping</button>
           <button type="button" id="plex-test">Test connection</button>
+          <button type="button" id="plex-match">Check file matching</button>
           <span id="plex-result" class="muted"></span>
         </div>
         <label class="check"><input type="checkbox" name="refresh_plex_after_changes"> Refresh Plex after renames and conversions</label>

@@ -79,3 +79,30 @@ def test_metadata_by_path_with_mapping_and_multi_episode(env, monkeypatch):
     from nativarr import naming
     p = naming.target_path(ep, "/media/TV", ".mkv")
     assert p == "/media/TV/Severance (2022) {tvdb-371980}/Season 01/Severance (2022) - s01e01-e02 - Good News About Hell.mkv"
+
+
+def test_suggest_mapping():
+    s = config.Settings()
+    plex_paths = ["/volume1/Plex/Movies/A (2000)/A (2000).mkv", "/volume1/Plex/Movies/B (2001)/B (2001).mkv"]
+    ours = ["/media/Movies/A (2000)/A (2000).mkv", "/media/Movies/B (2001)/B (2001).mkv"]
+    sug = plex.suggest_mapping(plex_paths, ours, s)
+    assert sug == {"plex": "/volume1/Plex", "local": "/media", "files": 2}
+
+
+def test_paging(env, monkeypatch):
+    calls = []
+
+    def fake_get(path, s=None, timeout=30, **params):
+        start = params["X-Plex-Container-Start"]
+        calls.append(start)
+        page = [{"n": i} for i in range(start, min(start + plex.PAGE_SIZE, 2500))]
+        return {"Metadata": page, "totalSize": 2500}
+    monkeypatch.setattr(plex, "_get", fake_get)
+    items = plex._get_all("/x", config.Settings())
+    assert len(items) == 2500 and calls == [0, 1000, 2000]
+
+
+def test_match_report(env, monkeypatch):
+    use_fake_plex(monkeypatch)
+    rep = plex.match_report(["/media/Movies/br2049.mkv", "/media/Movies/other.mkv"], refresh=True)
+    assert rep["matched"] == 1 and rep["our_files"] == 2 and rep["plex_files"] == 2

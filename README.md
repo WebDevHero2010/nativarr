@@ -10,6 +10,7 @@ Nativarr is a free, open-source, self-hosted app (MIT license) that runs in Dock
 
 - **Scans your movie and TV folders** and checks each file against your playback device (NVIDIA Shield TV built in). It tells you which files will make Plex transcode, and why.
 - **Finds space to reclaim.** It estimates how much each H.264, MPEG-4, MPEG-2 or VC-1 file would shrink as HEVC, then converts them in a background queue using Intel Quick Sync where available.
+- **Finds and repairs files the Shield refuses to play.** A deep check reads each 4K file's video headers to catch problems the normal scan can't see, such as stream headers that don't match the video, High tier HEVC or hidden Dolby Vision layers. **Repair** rebuilds the headers in minutes without re-encoding, and **Make test clip** lets you try a fix on your TV first.
 - **Renames files the Plex way**, using Plex's own match (or the file name if Plex isn't connected). You approve every rename, subtitles move with the video, and every rename can be undone.
 
 > Nativarr is not affiliated with or endorsed by Plex, Inc. or NVIDIA.
@@ -27,6 +28,10 @@ Nativarr is a free, open-source, self-hosted app (MIT license) that runs in Dock
 | Very high bitrate | Warning | May buffer over Wi-Fi |
 | AVI or MPEG-TS container, legacy codecs | Info | Remux or convert recommended |
 | H.264 and older codecs | Info | Space-saving candidate for HEVC |
+| Stream headers stored in the file don't match the video *(deep check)* | Warning | The Shield's player refuses to start; fixed by **Repair** |
+| HEVC High tier *(deep check)* | Warning | Some players refuse it |
+| Hidden Dolby Vision layers in a file labeled HDR10 *(deep check)* | Warning | Can break playback outside Dolby Vision mode |
+| Blu-ray style stream (frame delimiters, repeated headers) *(deep check)* | Info | Usually fine; try a test clip and Repair if it won't direct play |
 
 Profiles are plain JSON. Copy `nativarr/profiles/nvidia_shield_2019.json` into `/config/profiles/`, change the `id` and `name`, and edit it to add your own device.
 
@@ -72,7 +77,7 @@ You'll need DSM 7.2 or later with **Container Manager** installed.
    Change `/volume1/video` to the shared folder that holds your movies and TV shows.
 4. **Open Nativarr** at `http://YOUR-NAS-IP:8484`.
 5. **Settings → Libraries:** click **Add folder** and pick your movies folder (for example `/media/Movies`) and TV folder (`/media/TV Shows`). Choose the right type for each and save.
-6. **Optional, recommended: connect Plex.** Enter `http://YOUR-NAS-IP:32400` and your [Plex token](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/). Plex on Synology sees your files at `/volume1/video/...` while Nativarr sees `/media/...`, so add a path mapping from `/volume1/video` to `/media`. Click **Test connection**, then **Import from Plex** to link each library to its Plex section.
+6. **Optional, recommended: connect Plex.** Enter `http://YOUR-NAS-IP:32400` and your [Plex token](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/). Plex on Synology sees your files at `/volume1/video/...` while Nativarr sees `/media/...`, so add a path mapping from `/volume1/video` to `/media`. If you're not sure about the mapping, click **Check file matching**: Nativarr compares file names on both sides and suggests the right one. Click **Test connection**, then **Import from Plex** to link each library to its Plex section.
 7. Go to **Overview → Scan library**.
 
 **Quick Sync check:** the Convert page shows the encoders that work. If it only lists `libx265`, the container can't reach the GPU. Make sure the `devices` lines are in the compose file. If the problem remains, run `ls -l /dev/dri` over SSH and confirm that `renderD128` exists. Nativarr adds itself to that device's group automatically.

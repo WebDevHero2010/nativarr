@@ -76,6 +76,7 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 def status():
     s = config.load()
     return {"version": __version__, "now": time.time(), "scan": scanner.state, "worker": converter.state,
+            "deep": headers.bulk,
             "libraries": len(s.libraries), "plex": plex.configured(s),
             "profile": profiles.get(s.device_profile).get("name")}
 
@@ -133,6 +134,7 @@ def files(status: str = "", q: str = "", issue: str = "", candidates: bool = Fal
             "id": r["id"], "path": r["path"], "name": os.path.basename(r["path"]),
             "folder": os.path.relpath(os.path.dirname(r["path"]), r["library"]),
             "size": r["size"], "status": r["status"], "savings": r["savings"], "error": r["probe_error"],
+            "codec": v.get("codec"),
             "video": f"{(v.get('codec') or '?').upper()} {v.get('height') or ''}p"
                      + (f" {v['hdr'].replace('_', ' ').upper()}" if v.get("hdr") else ""),
             "audio": ", ".join(sorted({(a.get("codec") or "?").upper() for a in p.get("audio") or []})),
@@ -148,6 +150,8 @@ def file_detail(fid: int):
         raise HTTPException(404)
     r["probe"] = db.loads(r["probe"])
     r["analysis"] = db.loads(r["analysis"])
+    clips = testclip.clip_dir(r["library"])
+    r["test_clips"] = sum(len(f) for _, _, f in os.walk(clips)) if os.path.isdir(clips) else 0
     return r
 
 
@@ -204,6 +208,31 @@ def delete_test_clips(fid: int):
     if not f:
         raise HTTPException(404)
     return {"deleted": testclip.delete_all(f["library"])}
+
+
+@app.post("/api/deep-check/all")
+def deep_check_all(scope: str = "4k", only_new: bool = True):
+    """Deep check many files in the background (4K HEVC by default)."""
+    return {"started": headers.start_bulk("hevc" if scope == "hevc" else "4k", only_new)}
+
+
+@app.post("/api/deep-check/stop")
+def deep_check_stop():
+    headers.bulk["stopping"] = True
+    return {"ok": True}
+
+
+@app.get("/api/plex/match")
+def plex_match(refresh: bool = False):
+    """Do Plex's file paths line up with ours? Suggests a path mapping when they don't."""
+    s = config.load()
+    if not plex.configured(s):
+        return {"configured": False}
+    paths = [r["path"] for r in db.rows("SELECT path FROM files")]
+    try:
+        return {"configured": True, **plex.match_report(paths, refresh=refresh)}
+    except plex.PlexError as e:
+        return {"configured": True, "error": str(e)}
 
 
 @app.post("/api/scan")

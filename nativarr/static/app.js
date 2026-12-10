@@ -137,9 +137,70 @@ async function pollStatus() {
     }
     lastScanRunning = scanning;
     if (current === "convert") renderWorker(s.worker);
+    renderDeep(s.deep);
+    if (s.deep.running) scanning = true;
   } catch (e) { $("#activity").textContent = "Can't reach Nativarr"; }
   pollTimer = setTimeout(pollStatus, scanning ? 1500 : 4000);
 }
+let lastDeepRunning = false;
+function renderDeep(d) {
+  $("#deep-card").classList.toggle("hidden", !d.running);
+  $("#deep-all-btn").disabled = d.running;
+  if (d.running) {
+    const pct = d.total ? (d.done / d.total) * 100 : 0;
+    $("#deep-fill").style.width = pct.toFixed(1) + "%";
+    $("#deep-pct").textContent = d.total ? Math.floor(pct) + "%" : "";
+    $("#deep-count").textContent = `${num(d.done)} of ${num(d.total)} files · ${num(d.found)} with findings`;
+    $("#deep-current").textContent = d.current ? "🎬 " + d.current : "";
+    $("#deep-stop").disabled = d.stopping; $("#deep-stop").textContent = d.stopping ? "Stopping…" : "Stop";
+  } else if (lastDeepRunning) {
+    toast(`Deep check finished: ${num(d.done)} file(s) checked, ${num(d.found)} with findings. See the list on the Overview.`);
+    if (current === "overview") loadOverview();
+  }
+  lastDeepRunning = d.running;
+}
+$("#deep-all-btn").addEventListener("click", () => run(async () => {
+  const r = await api("/api/deep-check/all", { method: "POST" });
+  toast(r.started ? "Deep check started" : "A deep check is already running"); pollStatus();
+}));
+$("#deep-stop").addEventListener("click", () => run(async () => { await api("/api/deep-check/stop", { method: "POST" }); pollStatus(); }));
+
+// Plex path matching
+function matchMessage(m) {
+  if (!m.configured) return "";
+  if (m.error) return `Couldn't read Plex: ${m.error}`;
+  const pct = m.our_files ? Math.round((m.matched / m.our_files) * 100) : 0;
+  return `Plex knows ${num(m.matched)} of your ${num(m.our_files)} files (${pct}%).` + (m.errors?.length ? ` Problems: ${m.errors.join("; ")}` : "");
+}
+async function addMapping(sug) {
+  const s = await api("/api/settings");
+  s.path_mappings = [...s.path_mappings.filter((x) => x.plex !== sug.plex), { plex: sug.plex, local: sug.local }];
+  await api("/api/settings", { method: "PUT", body: s });
+  toast("Path mapping added"); checkPlexWarning(true);
+}
+async function checkPlexWarning(refresh) {
+  const box = $("#plex-warning");
+  try {
+    const m = await api("/api/plex/match" + (refresh ? "?refresh=true" : ""));
+    const bad = m.configured && !m.error && m.our_files > 0 && m.matched < m.our_files * 0.5;
+    box.classList.toggle("hidden", !bad);
+    if (bad) {
+      box.innerHTML = `<h3>Plex can't see most of your files</h3><p>${esc(matchMessage(m))} Without a path mapping, posters are missing and renames fall back to guessing from file names.</p>`
+        + (m.suggestion ? `<p>Plex calls your folder <code>${esc(m.suggestion.plex)}</code>, which is <code>${esc(m.suggestion.local)}</code> here.</p><div class="row"><button class="primary" id="apply-map">Add this path mapping</button></div>`
+          : m.example ? `<p class="muted">Example: Plex has <code>${esc(m.example.plex)}</code>, Nativarr has <code>${esc(m.example.ours)}</code>. Add a path mapping in Settings.</p>` : "");
+      $("#apply-map")?.addEventListener("click", () => run(() => addMapping(m.suggestion)));
+    }
+    return m;
+  } catch (e) { box.classList.add("hidden"); }
+}
+$("#plex-match").addEventListener("click", () => run(async () => {
+  $("#plex-result").textContent = "Checking… (large libraries take a little while)";
+  const m = await checkPlexWarning(true);
+  let msg = matchMessage(m || {}) || "Plex isn't set up yet";
+  if (m?.suggestion && m.matched < m.our_files * 0.5) msg += ` Suggested mapping: ${m.suggestion.plex} → ${m.suggestion.local} (see the Overview to add it).`;
+  $("#plex-result").textContent = msg;
+}));
+
 $("#scan-stop").addEventListener("click", () => run(async () => {
   if (!confirm("Stop the scan? Files checked so far are kept, and the next scan picks up the rest.")) return;
   await api("/api/scan/stop", { method: "POST" }); pollStatus();
@@ -147,7 +208,9 @@ $("#scan-stop").addEventListener("click", () => run(async () => {
 $("#scan-done-close").addEventListener("click", () => { const b = $("#scan-done"); b.dataset.dismissed = b.dataset.finished; b.classList.add("hidden"); });
 
 // ------------------------------------------------------------------ overview
+let plexChecked = false;
 async function loadOverview() {
+  if (!plexChecked) { plexChecked = true; checkPlexWarning(false); }
   const d = await api("/api/summary");
   const st = d.by_status;
   $("#stats").innerHTML = [
@@ -176,7 +239,7 @@ $("#full-scan-btn").addEventListener("click", () => run(async () => { await api(
 // ------------------------------------------------------------------ library
 let page = 0, issueFilter = "";
 const PAGE = 100;
-const selected = new Set();
+const selected = new Map(); // id -> {savings, codec}
 async function loadFiles() {
   const p = new URLSearchParams({ q: $("#f-q").value, status: $("#f-status").value, sort: $("#f-sort").value,
     candidates: $("#f-cand").checked, issue: issueFilter, limit: PAGE, offset: page * PAGE });
@@ -187,29 +250,41 @@ async function loadFiles() {
   $("#file-table tbody").innerHTML = d.items.map((f) => {
     const top = f.issues.filter((i) => i.category !== "space").slice(0, 2).map((i) => esc(i.message)).join(" · ");
     return `<tr>
-      <td><input type="checkbox" class="sel" value="${f.id}" ${selected.has(f.id) ? "checked" : ""} ${f.savings ? "" : "disabled"}></td>
+      <td><input type="checkbox" class="sel" value="${f.id}" data-savings="${f.savings || 0}" data-codec="${esc(f.codec || "")}" ${selected.has(f.id) ? "checked" : ""}></td>
       <td class="poster-col"><a href="#" data-id="${f.id}" class="poster" tabindex="-1">${posterImg(f.id)}</a></td>
       <td class="name"><a href="#" data-id="${f.id}"><div class="f">${esc(f.name)}</div></a><div class="d">${esc(f.folder)}</div>${top ? `<div class="issues-mini">${top}</div>` : ""}${f.error ? `<div class="issues-mini">${esc(f.error)}</div>` : ""}</td>
       <td>${esc(f.video)}</td><td>${esc(f.audio)}</td>
       <td class="num">${gb(f.size)}</td><td class="num">${f.savings ? gb(f.savings) : "—"}</td>
       <td><span class="pill ${f.status}">${STATUS_LABEL[f.status] || f.status}</span></td></tr>`;
   }).join("") || `<tr><td colspan="8" class="muted">No files match.</td></tr>`;
-  $$("#file-table .sel").forEach((c) => c.addEventListener("change", () => { c.checked ? selected.add(+c.value) : selected.delete(+c.value); updateSel(); }));
+  $$("#file-table .sel").forEach((c) => c.addEventListener("change", () => { toggleSel(c); updateSel(); }));
   $$("#file-table a[data-id]").forEach((a) => a.addEventListener("click", (e) => { e.preventDefault(); showDetail(a.dataset.id); }));
   $("#sel-all").checked = false; updateSel();
 }
 function posterImg(id) {
   return `<img src="/api/poster/${id}" alt="" loading="lazy" decoding="async" onerror="this.remove()">`;
 }
-function updateSel() { $("#queue-selected").disabled = !selected.size; $("#queue-selected").textContent = selected.size ? `Convert selected (${selected.size})` : "Convert selected"; }
+function toggleSel(c) { c.checked ? selected.set(+c.value, { savings: +c.dataset.savings, codec: c.dataset.codec }) : selected.delete(+c.value); }
+function selIds(test) { return [...selected].filter(([, v]) => test(v)).map(([id]) => id); }
+function updateSel() {
+  const conv = selIds((v) => v.savings > 0).length, rep = selIds((v) => v.codec === "hevc").length;
+  $("#queue-selected").disabled = !conv; $("#queue-selected").textContent = conv ? `Convert selected (${conv})` : "Convert selected";
+  $("#repair-selected").disabled = !rep; $("#repair-selected").textContent = rep ? `Repair selected (${rep})` : "Repair selected";
+}
 let qTimer;
 $("#f-q").addEventListener("input", () => { clearTimeout(qTimer); qTimer = setTimeout(() => { if (!$("#f-q").value) issueFilter = ""; page = 0; loadFiles(); }, 300); });
 ["#f-status", "#f-sort", "#f-cand"].forEach((s) => $(s).addEventListener("change", () => { page = 0; loadFiles(); }));
 $("#prev").addEventListener("click", () => { page--; loadFiles(); });
 $("#next").addEventListener("click", () => { page++; loadFiles(); });
-$("#sel-all").addEventListener("change", (e) => { $$("#file-table .sel:not(:disabled)").forEach((c) => { c.checked = e.target.checked; c.checked ? selected.add(+c.value) : selected.delete(+c.value); }); updateSel(); });
+$("#sel-all").addEventListener("change", (e) => { $$("#file-table .sel").forEach((c) => { c.checked = e.target.checked; toggleSel(c); }); updateSel(); });
+$("#repair-selected").addEventListener("click", () => run(async () => {
+  const ids = selIds((v) => v.codec === "hevc");
+  if (!confirm(`Repair ${ids.length} file(s)? Each is copied with its video stream headers rebuilt (nothing re-encoded), checked, then swapped in. Repairs start right away.`)) return;
+  const r = await api("/api/jobs", { method: "POST", body: { file_ids: ids, kind: "repair" } });
+  selected.clear(); toast(`${r.added} repair(s) queued. Follow them on the Convert page.`); loadFiles();
+}));
 $("#queue-selected").addEventListener("click", () => run(async () => {
-  const r = await api("/api/jobs", { method: "POST", body: { file_ids: [...selected] } });
+  const r = await api("/api/jobs", { method: "POST", body: { file_ids: selIds((v) => v.savings > 0) } });
   selected.clear(); toast(`${r.added} added to the convert queue`); loadFiles();
 }));
 
@@ -241,11 +316,14 @@ async function showDetail(id) {
     <h4>Findings</h4>${a.issues.length ? a.issues.map((i) => `<div class="issue"><span class="pill ${i.severity}">${i.severity}</span><div>${esc(i.message)}<div class="muted">${esc(i.fix)}</div></div></div>`).join("") : '<p class="muted">Direct plays with no issues.</p>'}
     ${f.probe_error ? `<p class="muted">${esc(f.probe_error)}</p>` : ""}
     ${p.deep ? deepHtml(p.deep) : ""}
-    <div class="row">${f.savings ? `<button class="primary" id="d-queue">Convert to HEVC</button>` : ""}<button id="d-recheck">Re-check this file</button>${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-repair" title="Rebuilds the video's stream headers without re-encoding. Fast and lossless.">Repair</button>` : ""}<button id="d-clip" title="Copies the first 10 minutes with rebuilt headers and simple audio, so you can test it on your TV">Make test clip</button>${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-deep">${p.deep ? "Run deep check again" : "Deep check"}</button>` : ""}</div>`;
+    <div class="row">${f.savings ? `<button class="primary" id="d-queue">Convert to HEVC</button>` : ""}<button id="d-recheck">Re-check this file</button>${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-repair" title="Rebuilds the video's stream headers without re-encoding. Fast and lossless.">Repair</button>` : ""}${f.test_clips ? `<button id="d-clips-del" title="Remove the Nativarr Test Clips folder for this library">Delete test clips (${f.test_clips})</button>` : ""}<button id="d-clip" title="Copies the first 10 minutes with rebuilt headers and simple audio, so you can test it on your TV">Make test clip</button>${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-deep">${p.deep ? "Run deep check again" : "Deep check"}</button>` : ""}</div>`;
   $("#d-repair")?.addEventListener("click", () => run(async () => {
     if (!confirm("Repair this file? Nativarr copies the whole movie with the video stream headers rebuilt (nothing is re-encoded), checks the copy, then replaces the original. This runs right away and takes a few minutes for a large file.")) return;
     await api("/api/jobs", { method: "POST", body: { file_ids: [f.id], kind: "repair" } });
     toast("Repair queued. Follow it on the Convert page."); $("#detail").close();
+  }));
+  $("#d-clips-del")?.addEventListener("click", () => run(async () => {
+    const d = await api(`/api/files/${f.id}/test-clips`, { method: "DELETE" }); toast(`Deleted ${d.deleted} test file(s)`); showDetail(f.id);
   }));
   $("#d-clip").addEventListener("click", () => run(async () => {
     const b = $("#d-clip"); b.disabled = true; b.textContent = "Making test clip…";
