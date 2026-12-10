@@ -142,7 +142,7 @@ def run_scan(full: bool = False) -> None:
             with _count_lock:
                 state["done"] += 1
 
-        with ThreadPoolExecutor(max_workers=max(1, s.scan_threads)) as pool:
+        with ThreadPoolExecutor(max_workers=min(16, max(1, s.scan_threads))) as pool:
             list(pool.map(work, todo))
         stopped = state["stopping"]
         state.update(phase="finishing", current="Updating results")

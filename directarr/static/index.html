@@ -199,6 +199,7 @@
       <div class="card">
         <h3>Scanning and naming</h3>
         <label>Rescan every (hours, 0 = never) <input name="scan_interval_hours" type="number" min="0"></label>
+        <label>Files to check at once (higher is faster; 4–6 suits most NAS models, applies to the next scan) <input name="scan_threads" type="number" min="1" max="16"></label>
         <label class="check"><input type="checkbox" name="include_ids_in_folders"> Add TMDB/TVDB IDs to folder names (helps Plex match)</label>
         <details>
           <summary>Name templates</summary>

@@ -37,7 +37,7 @@ class Settings(BaseModel):
 
     # Scanning
     scan_interval_hours: int = 12
-    scan_threads: int = 2
+    scan_threads: int = 4  # files checked at once; mostly waiting on the disk, so more than the CPU count is fine
 
     # Space-saving candidates
     min_file_size_mb: int = 700

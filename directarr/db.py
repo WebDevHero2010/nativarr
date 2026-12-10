@@ -68,6 +68,8 @@ def _path():
 def connect(write: bool = False) -> Iterator[sqlite3.Connection]:
     conn = sqlite3.connect(_path(), timeout=30)
     conn.row_factory = sqlite3.Row
+    # Safe with WAL, and avoids a disk flush after every file on NAS hard drives.
+    conn.execute("PRAGMA synchronous=NORMAL")
     try:
         if write:
             with _write_lock:
