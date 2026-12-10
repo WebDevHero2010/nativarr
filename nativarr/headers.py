@@ -100,7 +100,7 @@ def deep_check(path: str, frames: int = 50, timeout: int = 120) -> dict[str, Any
     }
 
 
-def findings(h: dict[str, Any], probe_info: dict[str, Any]) -> list[dict[str, str]]:
+def findings(h: dict[str, Any], probe_info: dict[str, Any], profile: dict | None = None) -> list[dict[str, str]]:
     """Plain-language findings from a deep check, in the same shape as analyze issues."""
     out = []
     if not h.get("ok"):
@@ -124,9 +124,16 @@ def findings(h: dict[str, Any], probe_info: dict[str, Any]) -> list[dict[str, st
                     "fix": "Repair (rebuilds the headers, no re-encode). The Shield's player often refuses these"})
     nals = {int(k): v for k, v in (h.get("nal_types") or {}).items()}  # keys are strings after saving
     if nals.get(35):
-        out.append({"severity": "info", "category": "video",
-                    "message": "Blu-ray style stream (frame delimiters, repeated headers)",
-                    "fix": "If it won't direct play on the Shield, try Make test clip, then Repair"})
+        v = (probe_info.get("video") or [{}])[0]
+        is_4k = (v.get("width") or 0) >= 3000 or (v.get("height") or 0) >= 1500
+        if is_4k and (profile or {}).get("warn_delimited_4k"):
+            out.append({"severity": "warning", "category": "video",
+                        "message": "Blu-ray style 4K stream: may not direct play on this device",
+                        "fix": "Make a test clip and play it; if the clip direct plays, Repair the file"})
+        else:
+            out.append({"severity": "info", "category": "video",
+                        "message": "Blu-ray style stream (frame delimiters, repeated headers)",
+                        "fix": "Usually fine; if it won't direct play, try Make test clip, then Repair"})
     if h["t35_metadata"]:
         out.append({"severity": "info", "category": "hdr", "message": "HDR10+ or caption metadata embedded",
                     "fix": "Usually harmless"})

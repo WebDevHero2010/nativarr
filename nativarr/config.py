@@ -34,6 +34,7 @@ class Settings(BaseModel):
     plex_token: str = ""
     path_mappings: list[PathMapping] = Field(default_factory=list)
     refresh_plex_after_changes: bool = True
+    watch_playback: bool = True  # record how Plex actually streams each file
 
     # Scanning
     scan_interval_hours: int = 12

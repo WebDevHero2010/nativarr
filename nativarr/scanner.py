@@ -89,9 +89,10 @@ def scan_file(path: str, library: str, kind: str, size: int, mtime: float) -> No
         info["size"] = info.get("size") or size
         old = db.one("SELECT probe, size, mtime FROM files WHERE path=?", (path,))
         if old and old["probe"] and old["size"] == size and abs(old["mtime"] - mtime) <= 1:
-            deep = json.loads(old["probe"]).get("deep")
-            if deep:
-                info["deep"] = deep  # keep a previous deep check while the file is unchanged
+            prev = json.loads(old["probe"])
+            for key in ("deep", "playback"):  # keep earlier checks while the file is unchanged
+                if prev.get(key):
+                    info[key] = prev[key]
         a = analyze.analyze(info, prof, s)
         db.execute(
             """INSERT INTO files (path, library, kind, size, mtime, probe, analysis, status, savings, probe_error, scanned_at)

@@ -29,5 +29,6 @@
     "may_burn_in": ["ass", "ssa"]
   },
   "max_bitrate_mbps": 120,
+  "warn_delimited_4k": true,
   "wifi_warning_mbps": 60
 }

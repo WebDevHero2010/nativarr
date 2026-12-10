@@ -95,3 +95,14 @@ def test_bulk_deep_check(env):
     assert wide["deep"]["delimiters"]
     headers.run_bulk("4k")  # already checked files are skipped
     assert headers.bulk["total"] == 0
+
+
+def test_delimited_4k_warns_on_shield():
+    h = {"ok": True, "tier": "Main", "dolby_vision_rpu": False, "dolby_vision_el": False, "t35_metadata": False,
+         "header_mismatch": [], "nal_types": {"35": 50}}
+    shield = profiles.get("nvidia_shield_2019")
+    four_k = {"video": [{"width": 3840, "height": 1600}]}
+    hd = {"video": [{"width": 1920, "height": 1080}]}
+    assert headers.findings(h, four_k, shield)[0]["severity"] == "warning"
+    assert headers.findings(h, hd, shield)[0]["severity"] == "info"
+    assert headers.findings(h, four_k, {})[0]["severity"] == "info"

@@ -15,7 +15,8 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, analyze, config, converter, db, headers, plex, posters, profiles, renamer, scanner, testclip
+from . import (__version__, analyze, config, converter, db, headers, playback, plex, posters, profiles, renamer,
+               scanner, testclip)
 
 logging.basicConfig(level=os.environ.get("NATIVARR_LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -50,6 +51,7 @@ def startup() -> None:
     db.init()
     threading.Thread(target=converter.worker_loop, daemon=True, name="convert").start()
     threading.Thread(target=scanner.scheduler_loop, daemon=True, name="scheduler").start()
+    threading.Thread(target=playback.loop, daemon=True, name="playback").start()
     log.info("Nativarr %s started. Config: %s", __version__, config.CONFIG_DIR)
 
 
@@ -76,7 +78,7 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 def status():
     s = config.load()
     return {"version": __version__, "now": time.time(), "scan": scanner.state, "worker": converter.state,
-            "deep": headers.bulk,
+            "deep": headers.bulk, "playback": playback.state,
             "libraries": len(s.libraries), "plex": plex.configured(s),
             "profile": profiles.get(s.device_profile).get("name")}
 

@@ -140,7 +140,17 @@ def analyze(info: dict[str, Any], profile: dict[str, Any], settings: Any = None)
 
     if info.get("deep"):
         from .headers import findings  # imported here to avoid a circular import
-        issues += findings(info["deep"], info)
+        issues += findings(info["deep"], info, profile)
+
+    pb = info.get("playback")
+    if pb and pb.get("video") == "transcode":
+        issues.append(_issue(TRANSCODE, "playback",
+                             f"Plex transcoded the video on {pb.get('player') or 'a player'} ({pb.get('when', '')})",
+                             "Seen during real playback. Try Make test clip, then Repair, or check that player's settings"))
+    elif pb and pb.get("audio") == "transcode":
+        issues.append(_issue(WARNING, "playback",
+                             f"Plex transcoded the audio on {pb.get('player') or 'a player'} ({pb.get('when', '')})",
+                             "Usually the audio track or the player's audio output settings"))
 
     issues.sort(key=lambda i: SEVERITY_RANK[i["severity"]])
     status = "ok"

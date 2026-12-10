@@ -1,0 +1,105 @@
+"""Live playback check: watch Plex's Now Playing list and record how each file was really streamed.
+
+A file Nativarr rates "Direct play" that Plex transcodes anyway gets a finding, which is the proof that
+the file (or the player's settings) needs attention. The latest playback of a file wins, so a file that
+direct plays after a repair is cleared automatically."""
+from __future__ import annotations
+
+import json
+import logging
+import time
+from datetime import datetime
+from typing import Any
+
+from . import analyze, config, db, plex, profiles
+
+log = logging.getLogger("nativarr.playback")
+
+POLL_SECONDS = 30
+state: dict[str, Any] = {"last_poll": None, "watching": 0, "error": None}
+_seen: dict[str, str] = {}  # session id -> last recorded decision, to avoid rewriting every poll
+
+
+def _decision(item: dict) -> tuple[str, str]:
+    """Return (video, audio) decisions: 'direct play', 'copy' (direct stream) or 'transcode'."""
+    ts = item.get("TranscodeSession")
+    if not ts:
+        return "direct play", "direct play"
+    return ts.get("videoDecision") or "copy", ts.get("audioDecision") or "copy"
+
+
+def _file_of(item: dict, s: config.Settings) -> str | None:
+    for media in item.get("Media", []) or []:
+        for part in media.get("Part", []) or []:
+            if part.get("file"):
+                return config.map_plex_path(part["file"], s)
+    key = item.get("ratingKey")
+    if not key:
+        return None
+    try:  # some Plex versions leave the file out of the session; look it up
+        meta = plex._get(f"/library/metadata/{key}", s).get("Metadata", [{}])[0]
+    except plex.PlexError:
+        return None
+    for media in meta.get("Media", []) or []:
+        for part in media.get("Part", []) or []:
+            if part.get("file"):
+                return config.map_plex_path(part["file"], s)
+    return None
+
+
+def record(local_path: str, player: str, video: str, audio: str, when: float | None = None) -> bool:
+    """Store the latest playback result on a file and re-run its findings. Returns True if the file is known."""
+    f = db.one("SELECT id, probe FROM files WHERE path=?", (local_path,))
+    if not f or not f["probe"]:
+        return False
+    info = json.loads(f["probe"])
+    stamp = datetime.fromtimestamp(when or time.time())
+    info["playback"] = {"player": player, "video": video, "audio": audio, "at": stamp.timestamp(),
+                        "when": stamp.strftime("%b %-d")}
+    s = config.load()
+    a = analyze.analyze(info, profiles.get(s.device_profile), s)
+    db.execute("UPDATE files SET probe=?, analysis=?, status=?, savings=? WHERE id=?",
+               (json.dumps(info), json.dumps(a), a["status"],
+                a["savings"]["bytes"] if a["savings"]["candidate"] else 0, f["id"]))
+    return True
+
+
+def poll_once() -> int:
+    s = config.load()
+    if not (s.watch_playback and plex.configured(s)):
+        return 0
+    items = plex._get("/status/sessions", s).get("Metadata", []) or []
+    state.update(watching=len(items), last_poll=time.time(), error=None)
+    recorded = 0
+    for item in items:
+        if item.get("type") not in ("movie", "episode"):
+            continue
+        player = (item.get("Player") or {})
+        name = player.get("title") or player.get("product") or "a player"
+        if (player.get("state") or "") == "buffering" and not item.get("TranscodeSession"):
+            continue  # too early to know; Plex may still fall back to a transcode
+        video, audio = _decision(item)
+        session = (item.get("Session") or {}).get("id") or f"{item.get('ratingKey')}-{name}"
+        signature = f"{video}/{audio}"
+        if _seen.get(session) == signature:
+            continue
+        path = _file_of(item, s)
+        if path and record(path, name, video, audio):
+            _seen[session] = signature
+            recorded += 1
+            log.info("Playback on %s: video %s, audio %s (%s)", name, video, audio, path)
+    if len(_seen) > 500:
+        _seen.clear()
+    return recorded
+
+
+def loop() -> None:
+    while True:
+        try:
+            poll_once()
+        except plex.PlexError as e:
+            state["error"] = str(e)
+        except Exception as e:  # never let this stop the app
+            log.exception("Playback check failed")
+            state["error"] = str(e)
+        time.sleep(POLL_SECONDS)
