@@ -215,7 +215,13 @@ $("#queue-selected").addEventListener("click", () => run(async () => {
 async function showDetail(id) {
   const f = await api("/api/files/" + id);
   const p = f.probe || {}, a = f.analysis || { issues: [] };
-  const v = (p.video || []).map((x) => `${x.codec?.toUpperCase()} ${x.width}x${x.height} ${x.bit_depth}-bit${x.hdr ? " " + x.hdr : ""}${x.dv_profile ? " P" + x.dv_profile : ""}${x.bitrate ? " · " + (x.bitrate / 1e6).toFixed(1) + " Mbps" : ""}`).join("<br>");
+  const v = (p.video || []).map((x) => {
+    const bits = [`${(x.codec || "?").toUpperCase()}${x.profile ? " " + x.profile : ""}${x.level ? " · Level " + x.level : ""}`,
+      `${x.width}×${x.height}${x.fps ? " · " + x.fps + " fps" : ""}${x.interlaced ? " · interlaced" : ""}`,
+      `${x.bit_depth}-bit ${x.pix_fmt || ""}${x.hdr ? " · " + x.hdr.replace("_", " ").toUpperCase() : ""}${x.dv_profile ? " profile " + x.dv_profile : ""}`];
+    if (x.bitrate) bits.push((x.bitrate / 1e6).toFixed(1) + " Mbps");
+    return bits.map(esc).join("<br>");
+  }).join("<br>");
   const au = (p.audio || []).map((x) => `${esc(x.language)}: ${esc(x.profile || x.codec)} ${x.channels}ch${x.default ? " (default)" : ""}`).join("<br>") || "None";
   const su = (p.subtitles || []).map((x) => `${esc(x.language)}: ${esc(x.codec)}${x.forced ? " (forced)" : ""}`).join("<br>") || "None";
   $("#detail-body").innerHTML = `<div class="detail-head"><div class="poster big">${posterImg(f.id)}</div><h3 style="word-break:break-word">${esc(f.path.split("/").pop())}</h3></div>
@@ -224,7 +230,8 @@ async function showDetail(id) {
     <div>Container</div><div>${esc(p.container)}</div><div>Video</div><div>${v}</div><div>Audio</div><div>${au}</div><div>Subtitles</div><div>${su}</div></div>
     <h4>Findings</h4>${a.issues.length ? a.issues.map((i) => `<div class="issue"><span class="pill ${i.severity}">${i.severity}</span><div>${esc(i.message)}<div class="muted">${esc(i.fix)}</div></div></div>`).join("") : '<p class="muted">Direct plays with no issues.</p>'}
     ${f.probe_error ? `<p class="muted">${esc(f.probe_error)}</p>` : ""}
-    ${f.savings ? `<div class="row"><button class="primary" id="d-queue">Convert to HEVC</button></div>` : ""}`;
+    <div class="row">${f.savings ? `<button class="primary" id="d-queue">Convert to HEVC</button>` : ""}<button id="d-recheck">Re-check this file</button></div>`;
+  $("#d-recheck").addEventListener("click", () => run(async () => { $("#d-recheck").disabled = true; $("#d-recheck").textContent = "Checking…"; await api(`/api/files/${f.id}/recheck`, { method: "POST" }); showDetail(f.id); }));
   $("#d-queue")?.addEventListener("click", () => run(async () => { await api("/api/jobs", { method: "POST", body: { file_ids: [f.id] } }); toast("Added to the queue"); $("#detail").close(); }));
   $("#detail").showModal();
 }

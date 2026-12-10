@@ -155,6 +155,17 @@ def poster(fid: int):
     return Response(data, media_type="image/jpeg", headers={"Cache-Control": "max-age=3600"})
 
 
+@app.post("/api/files/{fid}/recheck")
+def recheck(fid: int):
+    """Probe one file again (picks up details added in newer versions without a full rescan)."""
+    f = db.one("SELECT path, library, kind FROM files WHERE id=?", (fid,))
+    if not f or not os.path.exists(f["path"]):
+        raise HTTPException(404, "File not found")
+    st = os.stat(f["path"])
+    scanner.scan_file(f["path"], f["library"], f["kind"], st.st_size, st.st_mtime)
+    return file_detail(fid)
+
+
 @app.post("/api/scan")
 def scan(full: bool = False):
     if not config.load().libraries:

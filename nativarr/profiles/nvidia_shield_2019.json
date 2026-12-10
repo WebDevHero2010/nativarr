@@ -10,7 +10,10 @@
     "max_width": 4096,
     "max_height": 2304,
     "h264_max_bit_depth": 8,
-    "hevc_max_bit_depth": 10
+    "hevc_max_bit_depth": 10,
+    "h264_max_level": 5.2,
+    "hevc_max_level": 5.1,
+    "chroma": ["4:2:0"]
   },
   "hdr": {
     "hdr10": true,

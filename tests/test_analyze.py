@@ -61,3 +61,22 @@ def test_small_or_lean_files_are_not_candidates():
     assert not analyze.estimate_savings(info(vcodec="h264", size=300_000_000), s)["candidate"]
     lean = info(vcodec="h264", size=800_000_000, duration=7200)  # under 1 Mbps for 1080p
     assert not analyze.estimate_savings(lean, s)["candidate"]
+
+
+def test_hevc_level_and_chroma():
+    ok = info(depth=10, hdr="hdr10")
+    ok["video"][0].update(level=5.1, pix_fmt="yuv420p10le")
+    assert analyze.analyze(ok, SHIELD)["status"] == "ok"
+    high = info(depth=10, hdr="hdr10")
+    high["video"][0].update(level=6.1, pix_fmt="yuv420p10le")
+    a = analyze.analyze(high, SHIELD)
+    assert a["status"] == "transcode" and any("level 6.1" in i["message"] for i in a["issues"])
+    c422 = info(depth=10)
+    c422["video"][0]["pix_fmt"] = "yuv422p10le"
+    assert analyze.analyze(c422, SHIELD)["status"] == "transcode"
+
+
+def test_level_numbers():
+    from nativarr.probe import level_number
+    assert level_number("hevc", 153) == 5.1 and level_number("hevc", 183) == 6.1
+    assert level_number("h264", 51) == 5.1 and level_number("hevc", -99) is None

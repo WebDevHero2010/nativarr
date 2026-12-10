@@ -66,6 +66,23 @@ def _hdr(s: dict) -> tuple[str | None, int | None]:
     return None, None
 
 
+def level_number(codec: str | None, raw: Any) -> float | None:
+    """ffprobe reports HEVC level 5.1 as 153 and H.264 level 5.1 as 51."""
+    n = _int(raw, 0)
+    if n <= 0:
+        return None
+    if codec == "hevc":
+        return round(n / 30, 1)
+    if codec == "h264":
+        return round(n / 10, 1)
+    return None
+
+
+def chroma(pix_fmt: str | None) -> str:
+    p = pix_fmt or ""
+    return "4:4:4" if "444" in p else "4:2:2" if "422" in p else "4:2:0"
+
+
 def _lang(s: dict) -> str:
     return (s.get("tags") or {}).get("language", "und")
 
@@ -88,6 +105,8 @@ def normalize(raw: dict[str, Any]) -> dict[str, Any]:
                 "height": _int(s.get("height")),
                 "bit_depth": _bit_depth(s),
                 "pix_fmt": s.get("pix_fmt"),
+                "level": level_number(s.get("codec_name"), s.get("level")),
+                "interlaced": (s.get("field_order") or "progressive") not in ("progressive", "unknown"),
                 "fps": round(_fps(s.get("avg_frame_rate") or s.get("r_frame_rate")), 3),
                 "bitrate": _int(s.get("bit_rate")) or _int((s.get("tags") or {}).get("BPS")),
                 "hdr": hdr,

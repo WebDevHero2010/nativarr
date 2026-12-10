@@ -62,6 +62,19 @@ def analyze(info: dict[str, Any], profile: dict[str, Any], settings: Any = None)
         if codec == "hevc" and v.get("bit_depth", 8) > vp.get("hevc_max_bit_depth", 10):
             issues.append(_issue(TRANSCODE, "video", f"{v['bit_depth']}-bit HEVC isn't supported",
                                  "Re-encode to 10-bit HEVC"))
+        level = v.get("level")
+        max_level = vp.get(f"{codec}_max_level")
+        if level and max_level and level > max_level + 0.01:
+            issues.append(_issue(TRANSCODE, "video",
+                                 f"{codec.upper()} level {level:g} is above what the device can decode (max {max_level:g})",
+                                 "Re-encode, or remux with the level corrected if the file is mislabeled"))
+        from .probe import chroma
+        c = chroma(v.get("pix_fmt"))
+        if vp.get("chroma") and c not in vp["chroma"]:
+            issues.append(_issue(TRANSCODE, "video", f"{c} color isn't supported by the hardware decoder",
+                                 "Re-encode to 4:2:0"))
+        if v.get("interlaced"):
+            issues.append(_issue(INFO, "video", "Interlaced video", "Plays, but may look combed; deinterlace when converting"))
         if v.get("width", 0) > vp.get("max_width", 99999) or v.get("height", 0) > vp.get("max_height", 99999):
             issues.append(_issue(TRANSCODE, "video", f"Resolution {v['width']}x{v['height']} is above what the device supports",
                                  "Downscale to 4K"))
