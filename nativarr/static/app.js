@@ -100,6 +100,9 @@ function renderScan(sc, now) {
   return label;
 }
 
+function showUnreadable() {
+  $("#f-status").value = "error"; $("#f-cand").checked = false; $("#f-q").value = ""; issueFilter = ""; page = 0; show("library");
+}
 function renderScanDone(sc, now) {
   const r = sc.last_result, box = $("#scan-done");
   const recent = sc.finished_at && now - sc.finished_at < 3600;
@@ -109,7 +112,8 @@ function renderScanDone(sc, now) {
   if (r.removed) parts.push(`${num(r.removed)} deleted file${r.removed === 1 ? "" : "s"} removed from the list.`);
   if (r.unreadable) parts.push(`${num(r.unreadable)} file${r.unreadable === 1 ? "" : "s"} couldn't be read.`);
   if (r.stopped) parts.push("Scan again to pick up where it left off.");
-  $("#scan-done-text").textContent = parts.join(" ");
+  $("#scan-done-text").innerHTML = esc(parts.join(" ")) + (r.unreadable ? ' <a href="#" id="show-unreadable">Show them</a>' : "");
+  $("#show-unreadable")?.addEventListener("click", (e) => { e.preventDefault(); showUnreadable(); });
   box.classList.remove("hidden");
 }
 
@@ -226,6 +230,7 @@ async function loadOverview() {
     ["bad", st.transcode || 0, "Will transcode", "", "transcode"],
     ["save", gb(d.savings), "Could be saved", `${d.candidates} file${d.candidates === 1 ? "" : "s"} as HEVC`, "cand"],
     ["save", gb(d.saved), "Saved so far", `${d.converted} converted`, ""],
+    ...(st.error ? [["bad", st.error, "Unreadable", "click to manage", "error"]] : []),
   ].map(([cls, n, l, sub, f]) => `<div class="stat ${cls}" data-filter="${f}"><div class="n">${n}</div><div class="l">${l}${sub ? " · " + sub : ""}</div></div>`).join("");
   $$("#stats .stat").forEach((el) => el.addEventListener("click", () => {
     const f = el.dataset.filter; if (!f) return;
@@ -319,11 +324,12 @@ async function showDetail(id) {
   $("#detail-body").innerHTML = `<div class="detail-head"><div class="poster big">${posterImg(f.id)}</div><h3 style="word-break:break-word">${esc(f.path.split("/").pop())}</h3></div>
     <div class="kv"><div>Folder</div><div>${esc(f.path.split("/").slice(0, -1).join("/"))}</div>
     <div>Size</div><div>${gb(f.size)}${p.duration ? " · " + Math.round(p.duration / 60) + " min" : ""}${p.bitrate ? " · " + (p.bitrate / 1e6).toFixed(1) + " Mbps" : ""}</div>
-    <div>Container</div><div>${esc(p.container)}</div><div>Video</div><div>${v}</div><div>Audio</div><div>${au}</div><div>Subtitles</div><div>${su}</div></div>
-    <h4>Findings</h4>${a.issues.length ? a.issues.map((i) => `<div class="issue"><span class="pill ${i.severity}">${i.severity}</span><div>${esc(i.message)}<div class="muted">${esc(i.fix)}</div></div></div>`).join("") : '<p class="muted">Direct plays with no issues.</p>'}
-    ${f.probe_error ? `<p class="muted">${esc(f.probe_error)}</p>` : ""}
+    ${f.probe ? `<div>Container</div><div>${esc(p.container)}</div><div>Video</div><div>${v}</div><div>Audio</div><div>${au}</div><div>Subtitles</div><div>${su}</div>` : ""}</div>
+    ${!f.probe ? "" : `<h4>Findings</h4>`}${!f.probe ? "" : a.issues.length ? a.issues.map((i) => `<div class="issue"><span class="pill ${i.severity}">${i.severity}</span><div>${esc(i.message)}<div class="muted">${esc(i.fix)}</div></div></div>`).join("") : '<p class="muted">Direct plays with no issues.</p>'}
+    ${f.probe_error ? `<div class="error-box"><b>Couldn't read this file:</b> ${esc(f.error_explained)}<div class="muted" style="font-size:12px;margin-top:4px">ffmpeg said: ${esc(f.probe_error)}</div><div class="muted" style="font-size:12px;margin-top:4px">Fix it by replacing the file (for example, download it again), or ignore or delete it below.</div></div>` : ""}
+    ${f.ignored ? `<p class="muted">This file is <b>ignored</b>: it's left out of reports, counts, conversions and scans.</p>` : ""}
     ${p.deep ? deepHtml(p.deep) : ""}
-    <div class="row">${f.savings ? `<button class="primary" id="d-queue">Convert to HEVC</button>` : ""}<button id="d-recheck">Re-check this file</button>${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-repair" title="Rebuilds the video's stream headers without re-encoding. Fast and lossless.">Repair</button>` : ""}${f.test_clips ? `<button id="d-clips-del" title="Remove the Nativarr Test Clips folder for this library">Delete test clips (${f.test_clips})</button>` : ""}<button id="d-clip" title="Copies the first 10 minutes with rebuilt headers and simple audio, so you can test it on your TV">Make test clip</button>${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-deep">${p.deep ? "Run deep check again" : "Deep check"}</button>` : ""}</div>`;
+    <div class="row">${f.savings ? `<button class="primary" id="d-queue">Convert to HEVC</button>` : ""}<button id="d-recheck">Re-check this file</button><button id="d-ignore">${f.ignored ? "Stop ignoring" : "Ignore"}</button><button id="d-delete" class="danger">Delete file</button>${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-repair" title="Rebuilds the video's stream headers without re-encoding. Fast and lossless.">Repair</button>` : ""}${f.test_clips ? `<button id="d-clips-del" title="Remove the Nativarr Test Clips folder for this library">Delete test clips (${f.test_clips})</button>` : ""}${f.probe ? `<button id="d-clip" title="Copies the first 10 minutes with rebuilt headers and simple audio, so you can test it on your TV">Make test clip</button>` : ""}${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-deep">${p.deep ? "Run deep check again" : "Deep check"}</button>` : ""}</div>`;
   $("#d-repair")?.addEventListener("click", () => run(async () => {
     if (!confirm("Repair this file? Nativarr copies the whole movie with the video stream headers rebuilt (nothing is re-encoded), checks the copy, then replaces the original. This runs right away and takes a few minutes for a large file.")) return;
     await api("/api/jobs", { method: "POST", body: { file_ids: [f.id], kind: "repair" } });
@@ -332,7 +338,7 @@ async function showDetail(id) {
   $("#d-clips-del")?.addEventListener("click", () => run(async () => {
     const d = await api(`/api/files/${f.id}/test-clips`, { method: "DELETE" }); toast(`Deleted ${d.deleted} test file(s)`); showDetail(f.id);
   }));
-  $("#d-clip").addEventListener("click", () => run(async () => {
+  $("#d-clip")?.addEventListener("click", () => run(async () => {
     const b = $("#d-clip"); b.disabled = true; b.textContent = "Making test clip…";
     try {
       const r = await api(`/api/files/${f.id}/test-clip`, { method: "POST" });
@@ -349,6 +355,19 @@ async function showDetail(id) {
     const b = $("#d-deep"); b.disabled = true; b.textContent = "Reading video headers…";
     try { await api(`/api/files/${f.id}/deep-check`, { method: "POST" }); showDetail(f.id); }
     catch (e) { b.disabled = false; b.textContent = "Deep check"; throw e; }
+  }));
+  $("#d-ignore").addEventListener("click", () => run(async () => {
+    await api(`/api/files/${f.id}/ignore`, { method: "POST", body: { ignored: !f.ignored } });
+    toast(f.ignored ? "No longer ignored. It's included again from the next scan." : "Ignored. It won't show up in reports or scans.");
+    $("#detail").close(); if (current === "library") loadFiles(); else if (current === "overview") loadOverview();
+  }));
+  $("#d-delete").addEventListener("click", () => run(async () => {
+    const name = f.path.split("/").pop();
+    const extra = f.sidecars?.length ? `\n\nThese matching files will be deleted too:\n${f.sidecars.join("\n")}` : "";
+    if (!confirm(`Delete “${name}” from your NAS?${extra}\n\nIf the Recycle Bin is turned on for this shared folder, the files go there and can be restored. Otherwise they're deleted permanently.`)) return;
+    const r = await api(`/api/files/${f.id}`, { method: "DELETE" });
+    toast(r.recycle_bin ? `Moved ${r.deleted.length} file(s) to the Recycle Bin` : `Deleted ${r.deleted.length} file(s)`); $("#detail").close();
+    if (current === "library") loadFiles(); else if (current === "overview") loadOverview();
   }));
   $("#d-recheck").addEventListener("click", () => run(async () => { $("#d-recheck").disabled = true; $("#d-recheck").textContent = "Checking…"; await api(`/api/files/${f.id}/recheck`, { method: "POST" }); showDetail(f.id); }));
   $("#d-queue")?.addEventListener("click", () => run(async () => { await api("/api/jobs", { method: "POST", body: { file_ids: [f.id] } }); toast("Added to the queue"); $("#detail").close(); }));

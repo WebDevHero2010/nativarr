@@ -106,6 +106,8 @@ def init() -> None:
         c.execute("PRAGMA journal_mode=WAL")
         c.executescript(SCHEMA)
         cols = {r[1] for r in c.execute("PRAGMA table_info(files)")}
+        if "ignored" not in cols:
+            c.execute("ALTER TABLE files ADD COLUMN ignored INTEGER DEFAULT 0")
         if "no_convert" not in cols:  # databases from early builds
             c.execute("ALTER TABLE files ADD COLUMN no_convert INTEGER DEFAULT 0")
         jcols = {r[1] for r in c.execute("PRAGMA table_info(jobs)")}

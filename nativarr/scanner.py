@@ -123,7 +123,7 @@ def run_scan(full: bool = False) -> None:
     stopped = False
     try:
         s = config.load()
-        known = {r["path"]: r for r in db.rows("SELECT id, path, size, mtime FROM files")}
+        known = {r["path"]: r for r in db.rows("SELECT id, path, size, mtime, ignored FROM files")}
         seen: set[str] = set()
         for lib in s.libraries:
             state["library"] = lib.path
@@ -134,6 +134,8 @@ def run_scan(full: bool = False) -> None:
             for path, size, mtime in walk_library(lib.path, track=True):
                 seen.add(path)
                 old = known.get(path)
+                if old and old["ignored"]:
+                    continue  # ignored by the user: never probed again
                 if full or not old or old["size"] != size or abs(old["mtime"] - mtime) > 1:
                     todo.append((path, lib.path, lib.type, size, mtime))
         gone = [p for p in known if p not in seen]
@@ -162,7 +164,7 @@ def run_scan(full: bool = False) -> None:
         log.exception("Scan failed")
         state["last_error"] = str(e)
     finally:
-        errors = (db.one("SELECT COUNT(*) n FROM files WHERE status='error'") or {}).get("n", 0)
+        errors = (db.one("SELECT COUNT(*) n FROM files WHERE status='error' AND ignored=0") or {}).get("n", 0)
         state.update(running=False, phase="", current="", library="", finished_at=time.time(), stopping=False,
                      last_result={"checked": state["done"], "to_check": len(todo), "removed": len(gone),
                                   "unreadable": errors, "stopped": stopped,

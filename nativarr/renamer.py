@@ -48,7 +48,7 @@ def build_preview() -> dict[str, int]:
             plex_error = str(e)
 
     db.execute("DELETE FROM renames WHERE status IN ('pending','conflict','unmatched')")
-    files = db.rows("SELECT id, path, library, kind FROM files ORDER BY path")
+    files = db.rows("SELECT id, path, library, kind FROM files WHERE ignored=0 ORDER BY path")
     dismissed = {(r["old_path"], r["new_path"]) for r in
                  db.rows("SELECT old_path, new_path FROM renames WHERE status='dismissed'")}
     planned: dict[str, int] = {}

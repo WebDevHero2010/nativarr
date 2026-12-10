@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import secrets
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -15,8 +16,8 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import (__version__, analyze, config, converter, db, headers, playback, plex, posters, profiles, renamer,
-               scanner, testclip, updates)
+from . import (__version__, analyze, config, converter, db, headers, playback, plex, posters, probe, profiles,
+               renamer, scanner, testclip, updates)
 
 logging.basicConfig(level=os.environ.get("NATIVARR_LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -87,10 +88,12 @@ def status():
 @app.get("/api/summary")
 def summary():
     totals = db.one("SELECT COUNT(*) n, COALESCE(SUM(size),0) size, COALESCE(SUM(savings),0) savings, "
-                    "SUM(savings > 0) candidates FROM files") or {}
-    by_status = {r["status"]: r["n"] for r in db.rows("SELECT status, COUNT(*) n FROM files GROUP BY status")}
+                    "SUM(savings > 0) candidates FROM files WHERE ignored=0") or {}
+    by_status = {r["status"]: r["n"] for r in
+                 db.rows("SELECT status, COUNT(*) n FROM files WHERE ignored=0 GROUP BY status")}
+    by_status["ignored"] = (db.one("SELECT COUNT(*) n FROM files WHERE ignored=1") or {}).get("n", 0)
     issues: dict[str, dict[str, Any]] = {}
-    for r in db.rows("SELECT analysis FROM files WHERE analysis IS NOT NULL"):
+    for r in db.rows("SELECT analysis FROM files WHERE analysis IS NOT NULL AND ignored=0"):
         for i in json.loads(r["analysis"])["issues"]:
             if i["category"] == "space":
                 continue
@@ -113,9 +116,13 @@ SORTS = {"path": "path", "size": "size DESC", "savings": "savings DESC", "status
 def files(status: str = "", q: str = "", issue: str = "", candidates: bool = False, sort: str = "path",
           limit: int = 100, offset: int = 0):
     where, params = [], []
-    if status:
-        where.append("status=?")
-        params.append(status)
+    if status == "ignored":
+        where.append("ignored=1")
+    else:
+        where.append("ignored=0")
+        if status:
+            where.append("status=?")
+            params.append(status)
     if q:
         where.append("path LIKE ?")
         params.append(f"%{q}%")
@@ -126,7 +133,7 @@ def files(status: str = "", q: str = "", issue: str = "", candidates: bool = Fal
         where.append("savings > 0")
     clause = ("WHERE " + " AND ".join(where)) if where else ""
     total = db.one(f"SELECT COUNT(*) n FROM files {clause}", params)["n"]
-    rows = db.rows(f"SELECT id, path, library, kind, size, status, savings, analysis, probe, probe_error FROM files "
+    rows = db.rows(f"SELECT id, path, library, kind, size, status, savings, analysis, probe, probe_error, ignored FROM files "
                    f"{clause} ORDER BY {SORTS.get(sort, 'path')} LIMIT ? OFFSET ?", [*params, min(limit, 500), offset])
     items = []
     for r in rows:
@@ -136,7 +143,8 @@ def files(status: str = "", q: str = "", issue: str = "", candidates: bool = Fal
         items.append({
             "id": r["id"], "path": r["path"], "name": os.path.basename(r["path"]),
             "folder": os.path.relpath(os.path.dirname(r["path"]), r["library"]),
-            "size": r["size"], "status": r["status"], "savings": r["savings"], "error": r["probe_error"],
+            "size": r["size"], "status": r["status"], "savings": r["savings"],
+            "error": probe.explain(r["probe_error"]), "ignored": bool(r["ignored"]),
             "codec": v.get("codec"),
             "video": f"{(v.get('codec') or '?').upper()} {v.get('height') or ''}p"
                      + (f" {v['hdr'].replace('_', ' ').upper()}" if v.get("hdr") else ""),
@@ -153,6 +161,8 @@ def file_detail(fid: int):
         raise HTTPException(404)
     r["probe"] = db.loads(r["probe"])
     r["analysis"] = db.loads(r["analysis"])
+    r["error_explained"] = probe.explain(r["probe_error"])
+    r["sidecars"] = [os.path.basename(p) for p in renamer.sidecars(r["path"])] if os.path.exists(r["path"]) else []
     clips = testclip.clip_dir(r["library"])
     r["test_clips"] = sum(len(f) for _, _, f in os.walk(clips)) if os.path.isdir(clips) else 0
     return r
@@ -249,6 +259,69 @@ def playback_history(limit: int = 100, transcodes_only: bool = False):
 @app.post("/api/updates/check")
 def check_updates():
     return updates.check()
+
+
+@app.post("/api/files/{fid}/ignore")
+def ignore_file(fid: int, data: dict = Body(default={})):
+    """Hide a file from reports, counts and conversions, and stop scanning it (or undo that)."""
+    ignored = 1 if data.get("ignored", True) else 0
+    if not db.one("SELECT id FROM files WHERE id=?", (fid,)):
+        raise HTTPException(404)
+    db.execute("UPDATE files SET ignored=? WHERE id=?", (ignored, fid))
+    if ignored:
+        db.execute("UPDATE jobs SET status='cancelled', finished_at=? WHERE file_id=? AND status='queued'",
+                   (db.now(), fid))
+    return {"ok": True, "ignored": bool(ignored)}
+
+
+@app.delete("/api/files/{fid}")
+def delete_file(fid: int, sidecars: bool = True):
+    """Delete a video (and, by default, its matching subtitle and artwork files) from disk."""
+    f = db.one("SELECT * FROM files WHERE id=?", (fid,))
+    if not f:
+        raise HTTPException(404)
+    s = config.load()
+    lib = next((lb for lb in s.libraries if lb.path == f["library"]), None)
+    if not lib or not os.path.abspath(f["path"]).startswith(os.path.abspath(lib.path) + os.sep):
+        raise HTTPException(400, "Only files inside your libraries can be deleted")
+    if db.one("SELECT id FROM jobs WHERE file_id=? AND status='running'", (fid,)):
+        raise HTTPException(400, "This file is being converted right now; cancel that first")
+    removed = []
+    targets = ([*renamer.sidecars(f["path"])] if sidecars and os.path.exists(f["path"]) else []) + [f["path"]]
+    bin_root = recycle_bin(f["path"])
+    for p in targets:
+        try:
+            if bin_root:  # Synology Recycle Bin is on for this share: move there so it can be restored
+                dest = os.path.join(bin_root, "#recycle", os.path.relpath(p, bin_root))
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                if os.path.exists(dest):
+                    base, ext = os.path.splitext(dest)
+                    dest = f"{base} ({int(time.time())}){ext}"
+                shutil.move(p, dest)
+            else:
+                os.remove(p)
+            removed.append(os.path.basename(p))
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            raise HTTPException(400, f"Couldn't delete {os.path.basename(p)}: {e}") from e
+    renamer._remove_empty_dirs(os.path.dirname(f["path"]), lib.path)
+    db.execute("UPDATE jobs SET status='cancelled', finished_at=? WHERE file_id=? AND status='queued'", (db.now(), fid))
+    db.execute("DELETE FROM files WHERE id=?", (fid,))
+    if lib.plex_section and s.refresh_plex_after_changes and plex.configured(s):
+        plex.refresh(lib.plex_section)
+    log.info("%s %s", "Moved to Recycle Bin:" if bin_root else "Deleted", ", ".join(removed))
+    return {"deleted": removed, "recycle_bin": bool(bin_root)}
+
+
+def recycle_bin(path: str) -> str | None:
+    """The shared folder root that has a Synology Recycle Bin (#recycle), if any, above this file."""
+    d = os.path.dirname(os.path.abspath(path))
+    while d and d != "/":
+        if os.path.isdir(os.path.join(d, "#recycle")):
+            return d
+        d = os.path.dirname(d)
+    return None
 
 
 @app.post("/api/scan")
@@ -387,7 +460,7 @@ def jobs(limit: int = 200):
 def add_jobs(data: dict = Body(...)):
     ids = [int(i) for i in data.get("file_ids", [])]
     if data.get("all_candidates"):
-        ids = [r["id"] for r in db.rows("SELECT id FROM files WHERE savings > 0 ORDER BY savings DESC")]
+        ids = [r["id"] for r in db.rows("SELECT id FROM files WHERE savings > 0 AND ignored=0 ORDER BY savings DESC")]
     kind = "repair" if data.get("kind") == "repair" else "convert"
     return {"added": converter.enqueue(ids, kind)}
 

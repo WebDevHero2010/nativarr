@@ -164,7 +164,7 @@ def run_bulk(scope: str = "4k", only_new: bool = True) -> None:
                     started_at=time.time(), finished_at=None)
     try:
         todo = []
-        for r in db.rows("SELECT id, path, probe FROM files WHERE probe IS NOT NULL"):
+        for r in db.rows("SELECT id, path, probe FROM files WHERE probe IS NOT NULL AND ignored=0"):
             info = json.loads(r["probe"])
             old = info.get("deep") or {}
             fresh = old.get("ok") and "header_mismatch" in old  # checks from older versions lack this

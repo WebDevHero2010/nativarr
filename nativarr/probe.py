@@ -13,6 +13,27 @@ class ProbeError(Exception):
     pass
 
 
+FRIENDLY_ERRORS = [
+    ("moov atom not found", "Incomplete MP4: the download or copy didn't finish"),
+    ("EBML header parsing failed", "Damaged MKV: the start of the file is missing or corrupt"),
+    ("Invalid data found when processing input", "Damaged or incomplete file (often an interrupted download)"),
+    ("Permission denied", "Nativarr isn't allowed to read this file (check the share permissions and PUID)"),
+    ("No such file", "The file disappeared while it was being checked"),
+    ("timed out", "Reading the file took too long (it may be on a sleeping or very slow drive)"),
+    ("End of file", "The file ends too early (incomplete download or copy)"),
+]
+
+
+def explain(error: str | None) -> str:
+    """Turn an ffprobe error into a plain sentence."""
+    if not error:
+        return ""
+    for needle, text in FRIENDLY_ERRORS:
+        if needle.lower() in error.lower():
+            return text
+    return "ffmpeg couldn't read this file; it is probably damaged or not a real video"
+
+
 def run_ffprobe(path: str, timeout: int = 120) -> dict[str, Any]:
     cmd = [FFPROBE, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path]
     try:
