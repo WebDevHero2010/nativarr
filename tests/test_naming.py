@@ -70,7 +70,9 @@ def test_upgrade_from_directarr(env, monkeypatch):
     assert db.rows("SELECT name FROM sqlite_master WHERE name='marker'")
 
     monkeypatch.setenv("DIRECTARR_PASSWORD", "old")
-    monkeypatch.delenv("NATIVARR_PASSWORD", raising=False)
+    # Let monkeypatch remember that NATIVARR_PASSWORD was unset, so it's removed again after this test.
+    monkeypatch.setenv("NATIVARR_PASSWORD", "placeholder")
+    monkeypatch.delenv("NATIVARR_PASSWORD")
     import nativarr
     importlib.reload(nativarr)
     assert os.environ["NATIVARR_PASSWORD"] == "old"

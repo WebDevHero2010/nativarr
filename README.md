@@ -11,7 +11,7 @@ Nativarr is a free, open-source, self-hosted app (MIT license) that runs in Dock
 - **Scans your movie and TV folders** and checks each file against your playback device (NVIDIA Shield TV built in). It tells you which files will make Plex transcode, and why.
 - **Finds space to reclaim.** It estimates how much each H.264, MPEG-4, MPEG-2 or VC-1 file would shrink as HEVC, then converts them in a background queue using Intel Quick Sync where available.
 - **Finds and repairs files the Shield refuses to play.** A deep check reads each 4K file's video headers to catch problems the normal scan can't see, such as stream headers that don't match the video, High tier HEVC or hidden Dolby Vision layers. **Repair** rebuilds the headers in minutes without re-encoding, and **Make test clip** lets you try a fix on your TV first.
-- **Watches real playback.** Every 30 seconds Nativarr looks at Plex's Now Playing list and flags any file that Plex actually transcoded, and on which player. A later direct play clears the flag.
+- **Watches real playback.** Every 30 seconds Nativarr looks at Plex's Now Playing list and flags any file that Plex actually transcoded, and on which player. A later direct play clears the flag. The **Playback** page lists recent plays with the player, user and whether video and audio were direct played, direct streamed or transcoded.
 - **Renames files the Plex way**, using Plex's own match (or the file name if Plex isn't connected). You approve every rename, subtitles move with the video, and every rename can be undone.
 
 > Nativarr is not affiliated with or endorsed by Plex, Inc. or NVIDIA.

@@ -65,3 +65,21 @@ def test_playback_survives_rescan(env, monkeypatch):
     playback.poll_once()
     scanner.run_scan(full=True)
     assert status()[0] == "transcode"
+
+
+def test_history(env, monkeypatch):
+    from fastapi.testclient import TestClient
+    from nativarr import main
+    plex_file = "/volume1/Plex/Movies/Azkaban (2004)/Azkaban (2004).mkv"
+    first = session(plex_file, ("transcode", "transcode"))
+    first["Metadata"][0].update(title="Azkaban", year=2004, User={"title": "Marco"})
+    setup(env, monkeypatch, [first, session(plex_file)])
+    playback.poll_once()
+    playback._seen.clear()
+    playback.poll_once()
+    c = TestClient(main.app)
+    events = c.get("/api/playback").json()["events"]
+    assert [e["video"] for e in events] == ["direct play", "transcode"]  # newest first
+    assert events[1]["title"] == "Azkaban (2004)" and events[1]["user"] == "Marco"
+    only = c.get("/api/playback?transcodes_only=true").json()["events"]
+    assert len(only) == 1 and only[0]["current_status"] == "ok"

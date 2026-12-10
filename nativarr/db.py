@@ -42,6 +42,19 @@ CREATE TABLE IF NOT EXISTS renames (
     applied_at REAL
 );
 
+CREATE TABLE IF NOT EXISTS playback_events (
+    id INTEGER PRIMARY KEY,
+    file_id INTEGER,
+    path TEXT,
+    title TEXT,
+    player TEXT,
+    user TEXT,
+    video TEXT,
+    audio TEXT,
+    at REAL
+);
+CREATE INDEX IF NOT EXISTS playback_at ON playback_events(at);
+
 CREATE TABLE IF NOT EXISTS jobs (
     id INTEGER PRIMARY KEY,
     file_id INTEGER,

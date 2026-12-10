@@ -237,6 +237,14 @@ def plex_match(refresh: bool = False):
         return {"configured": True, "error": str(e)}
 
 
+@app.get("/api/playback")
+def playback_history(limit: int = 100, transcodes_only: bool = False):
+    where = "WHERE video='transcode' OR audio='transcode'" if transcodes_only else ""
+    rows = db.rows(f"SELECT e.*, f.status AS current_status FROM playback_events e "
+                   f"LEFT JOIN files f ON f.id = e.file_id {where} ORDER BY e.at DESC LIMIT ?", (min(limit, 500),))
+    return {"events": rows, "watching": playback.state}
+
+
 @app.post("/api/scan")
 def scan(full: bool = False):
     if not config.load().libraries:

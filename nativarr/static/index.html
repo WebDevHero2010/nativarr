@@ -15,6 +15,7 @@
     <button data-tab="library">Library</button>
     <button data-tab="rename">Rename</button>
     <button data-tab="convert">Convert</button>
+    <button data-tab="playback">Playback</button>
     <button data-tab="settings">Settings</button>
   </nav>
   <div id="activity" class="activity"></div>
@@ -143,6 +144,23 @@
     <div class="table-wrap">
       <table id="job-table">
         <thead><tr><th>File</th><th>Status</th><th>Progress</th><th>Result</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Playback -->
+  <section id="playback" class="tab">
+    <div class="card hint">
+      <p>Every 30 seconds Nativarr checks what Plex is playing and records how each file was streamed. A video transcode on a file Nativarr rated "Direct play" means the file or the player needs attention.</p>
+    </div>
+    <div class="row">
+      <label class="check"><input type="checkbox" id="pb-transcodes"> Only show transcodes</label>
+      <span id="pb-status" class="muted"></span>
+    </div>
+    <div class="table-wrap">
+      <table id="pb-table">
+        <thead><tr><th class="poster-col"></th><th>Played</th><th>When</th><th>Player</th><th>Video</th><th>Audio</th><th>File now</th></tr></thead>
         <tbody></tbody>
       </table>
     </div>

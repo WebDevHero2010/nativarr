@@ -25,7 +25,7 @@ function show(tab) {
   current = tab;
   $$("#tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
   $$(".tab").forEach((s) => s.classList.toggle("active", s.id === tab));
-  ({ overview: loadOverview, library: loadFiles, rename: loadRenames, convert: loadJobs, settings: loadSettings })[tab]?.();
+  ({ overview: loadOverview, library: loadFiles, rename: loadRenames, convert: loadJobs, playback: loadPlayback, settings: loadSettings })[tab]?.();
   history.replaceState(null, "", "#" + tab);
 }
 $$("#tabs button").forEach((b) => b.addEventListener("click", () => show(b.dataset.tab)));
@@ -137,6 +137,7 @@ async function pollStatus() {
     }
     lastScanRunning = scanning;
     if (current === "convert") renderWorker(s.worker);
+    if (current === "playback" && Date.now() - (loadPlayback.at || 0) > 15000) { loadPlayback.at = Date.now(); loadPlayback(); }
     renderDeep(s.deep);
     if (s.deep.running) scanning = true;
   } catch (e) { $("#activity").textContent = "Can't reach Nativarr"; }
@@ -419,6 +420,32 @@ $("#queue-all").addEventListener("click", () => run(async () => {
 }));
 $("#pause-btn").addEventListener("click", () => run(async () => { await api($("#pause-btn").dataset.paused ? "/api/queue/resume" : "/api/queue/pause", { method: "POST" }); pollStatus(); }));
 $("#clear-btn").addEventListener("click", () => run(async () => { await api("/api/jobs/finished", { method: "DELETE" }); loadJobs(); }));
+
+// ------------------------------------------------------------------ playback history
+const DECISION = { "direct play": ["ok", "Direct play"], copy: ["info", "Direct stream"], transcode: ["transcode", "Transcode"] };
+function decisionPill(d) { const [cls, label] = DECISION[d] || ["info", d || "?"]; return `<span class="pill ${cls}">${esc(label)}</span>`; }
+function ago(ts) {
+  const s = Date.now() / 1000 - ts;
+  if (s < 90) return "just now";
+  if (s < 3600) return Math.round(s / 60) + " min ago";
+  const d = new Date(ts * 1000);
+  return s < 86400 ? d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : d.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
+async function loadPlayback() {
+  const d = await api("/api/playback?limit=200&transcodes_only=" + $("#pb-transcodes").checked);
+  const w = d.watching;
+  $("#pb-status").textContent = w.error ? "⚠ " + w.error : w.last_poll ? `Last checked ${ago(w.last_poll)} · ${w.watching} playing now` : "Waiting for the first check (Plex must be connected)";
+  $("#pb-table tbody").innerHTML = d.events.map((e) => `<tr>
+      <td class="poster-col">${e.file_id ? `<a href="#" class="poster" data-id="${e.file_id}" tabindex="-1">${posterImg(e.file_id)}</a>` : ""}</td>
+      <td class="name"><div class="f">${esc(e.title || e.path.split("/").pop())}</div><div class="d">${esc(e.path.split("/").pop())}</div></td>
+      <td style="white-space:nowrap">${esc(ago(e.at))}</td>
+      <td>${esc(e.player || "")}${e.user ? `<div class="d muted">${esc(e.user)}</div>` : ""}</td>
+      <td>${decisionPill(e.video)}</td><td>${decisionPill(e.audio)}</td>
+      <td>${e.current_status ? `<span class="pill ${e.current_status}">${STATUS_LABEL[e.current_status] || e.current_status}</span>` : ""}</td></tr>`).join("")
+    || `<tr><td colspan="7" class="muted">No plays recorded yet. Play something on Plex and it shows up here within 30 seconds.</td></tr>`;
+  $$("#pb-table a[data-id]").forEach((a) => a.addEventListener("click", (ev) => { ev.preventDefault(); showDetail(a.dataset.id); }));
+}
+$("#pb-transcodes").addEventListener("change", loadPlayback);
 
 // ------------------------------------------------------------------ settings
 let settings = null;

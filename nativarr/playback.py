@@ -47,7 +47,8 @@ def _file_of(item: dict, s: config.Settings) -> str | None:
     return None
 
 
-def record(local_path: str, player: str, video: str, audio: str, when: float | None = None) -> bool:
+def record(local_path: str, player: str, video: str, audio: str, when: float | None = None,
+           title: str | None = None, user: str | None = None) -> bool:
     """Store the latest playback result on a file and re-run its findings. Returns True if the file is known."""
     f = db.one("SELECT id, probe FROM files WHERE path=?", (local_path,))
     if not f or not f["probe"]:
@@ -61,7 +62,18 @@ def record(local_path: str, player: str, video: str, audio: str, when: float | N
     db.execute("UPDATE files SET probe=?, analysis=?, status=?, savings=? WHERE id=?",
                (json.dumps(info), json.dumps(a), a["status"],
                 a["savings"]["bytes"] if a["savings"]["candidate"] else 0, f["id"]))
+    db.execute("INSERT INTO playback_events (file_id, path, title, player, user, video, audio, at) "
+               "VALUES (?,?,?,?,?,?,?,?)", (f["id"], local_path, title, player, user, video, audio, stamp.timestamp()))
+    db.execute("DELETE FROM playback_events WHERE id <= (SELECT MAX(id) - 2000 FROM playback_events)")
     return True
+
+
+def title_of(item: dict) -> str:
+    if item.get("type") == "episode":
+        return (f"{item.get('grandparentTitle', '')} · S{int(item.get('parentIndex') or 0):02}"
+                f"E{int(item.get('index') or 0):02} · {item.get('title', '')}")
+    year = f" ({item['year']})" if item.get("year") else ""
+    return f"{item.get('title', '')}{year}"
 
 
 def poll_once() -> int:
@@ -84,7 +96,8 @@ def poll_once() -> int:
         if _seen.get(session) == signature:
             continue
         path = _file_of(item, s)
-        if path and record(path, name, video, audio):
+        user = (item.get("User") or {}).get("title")
+        if path and record(path, name, video, audio, title=title_of(item), user=user):
             _seen[session] = signature
             recorded += 1
             log.info("Playback on %s: video %s, audio %s (%s)", name, video, audio, path)
