@@ -44,15 +44,20 @@ def test_scan_rename_undo(env):
 
 def test_flags_problem_files(env):
     from directarr import db, scanner
-    setup_library(env, {
-        "AV1 Movie (2020)/AV1 Movie (2020).mkv": {"vcodec": "libaom-av1", "extra": ["-cpu-used", "8"]},
-        "Styled (2021)/Styled (2021).mkv": {"subs": "ass"},
-    })
+    import subprocess
+    from conftest import FFMPEG
+    encoders = subprocess.run([FFMPEG, "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
+    files = {"Styled (2021)/Styled (2021).mkv": {"subs": "ass"}}
+    if "libsvtav1" in encoders:
+        files["AV1 Movie (2020)/AV1 Movie (2020).mkv"] = {"vcodec": "libsvtav1", "size": "640x360"}
+    elif "libaom-av1" in encoders:
+        files["AV1 Movie (2020)/AV1 Movie (2020).mkv"] = {"vcodec": "libaom-av1", "extra": ["-cpu-used", "8"]}
+    setup_library(env, files)
     scanner.run_scan()
     by_name = {os.path.basename(r["path"]): r["status"] for r in db.rows("SELECT path, status FROM files")}
     assert by_name["Styled (2021).mkv"] == "warning"
     if "AV1 Movie (2020).mkv" in by_name:  # only if this ffmpeg has an AV1 encoder
-        assert by_name["AV1 Movie (2020).mkv"] in ("transcode", "error")
+        assert by_name["AV1 Movie (2020).mkv"] == "transcode"
 
 
 def test_convert_h264_to_hevc(env):
