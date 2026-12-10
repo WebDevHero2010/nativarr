@@ -15,7 +15,7 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, analyze, config, converter, db, headers, plex, posters, profiles, renamer, scanner
+from . import __version__, analyze, config, converter, db, headers, plex, posters, profiles, renamer, scanner, testclip
 
 logging.basicConfig(level=os.environ.get("NATIVARR_LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -187,6 +187,23 @@ def deep_check(fid: int):
                (json.dumps(info), json.dumps(a), a["status"],
                 a["savings"]["bytes"] if a["savings"]["candidate"] else 0, fid))
     return file_detail(fid)
+
+
+@app.post("/api/files/{fid}/test-clip")
+def make_test_clip(fid: int):
+    """Make a 10-minute copy with rebuilt headers and simple audio, to try on the TV."""
+    result = testclip.make(fid)
+    if not result.get("ok"):
+        raise HTTPException(400, result.get("error", "Couldn't make the clip"))
+    return result
+
+
+@app.delete("/api/files/{fid}/test-clips")
+def delete_test_clips(fid: int):
+    f = db.one("SELECT library FROM files WHERE id=?", (fid,))
+    if not f:
+        raise HTTPException(404)
+    return {"deleted": testclip.delete_all(f["library"])}
 
 
 @app.post("/api/scan")

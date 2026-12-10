@@ -15,7 +15,8 @@ log = logging.getLogger("nativarr.scan")
 
 VIDEO_EXTS = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts", ".m2ts", ".wmv", ".webm", ".mpg", ".mpeg", ".flv"}
 # Synology index folders, recycle bins and other places that never hold real media.
-SKIP_DIRS = {"@eaDir", "#recycle", "#snapshot", ".@__thumb", "@Recycle", ".Trash", "lost+found"}
+SKIP_DIRS = {"@eaDir", "#recycle", "#snapshot", ".@__thumb", "@Recycle", ".Trash", "lost+found",
+             "Nativarr Test Clips"}
 EXTRAS_DIRS = {"extras", "featurettes", "behind the scenes", "deleted scenes", "interviews", "scenes",
                "shorts", "trailers", "other", "samples", "sample"}
 

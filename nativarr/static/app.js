@@ -241,7 +241,20 @@ async function showDetail(id) {
     <h4>Findings</h4>${a.issues.length ? a.issues.map((i) => `<div class="issue"><span class="pill ${i.severity}">${i.severity}</span><div>${esc(i.message)}<div class="muted">${esc(i.fix)}</div></div></div>`).join("") : '<p class="muted">Direct plays with no issues.</p>'}
     ${f.probe_error ? `<p class="muted">${esc(f.probe_error)}</p>` : ""}
     ${p.deep ? deepHtml(p.deep) : ""}
-    <div class="row">${f.savings ? `<button class="primary" id="d-queue">Convert to HEVC</button>` : ""}<button id="d-recheck">Re-check this file</button>${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-deep">${p.deep ? "Run deep check again" : "Deep check"}</button>` : ""}</div>`;
+    <div class="row">${f.savings ? `<button class="primary" id="d-queue">Convert to HEVC</button>` : ""}<button id="d-recheck">Re-check this file</button><button id="d-clip" title="Copies the first 10 minutes with rebuilt headers and simple audio, so you can test it on your TV">Make test clip</button>${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-deep">${p.deep ? "Run deep check again" : "Deep check"}</button>` : ""}</div>`;
+  $("#d-clip").addEventListener("click", () => run(async () => {
+    const b = $("#d-clip"); b.disabled = true; b.textContent = "Making test clip…";
+    try {
+      const r = await api(`/api/files/${f.id}/test-clip`, { method: "POST" });
+      b.textContent = "Test clip ready";
+      const box = document.createElement("div"); box.className = "card hint"; box.style.marginTop = "12px";
+      box.innerHTML = `<b>Test clip made:</b> “${esc(r.title)}”<ul style="margin:6px 0 8px 18px;padding:0">${r.changes.map((c) => `<li>${esc(c)}</li>`).join("")}</ul>
+        <div class="muted">It's in the “Nativarr Test Clips” folder of this library. Scan the library in Plex if it doesn't show up, then play it on your TV.</div>
+        <div class="row"><button id="d-clip-del" class="small">Delete test clips</button></div>`;
+      $("#detail-body").appendChild(box);
+      $("#d-clip-del").addEventListener("click", () => run(async () => { const d = await api(`/api/files/${f.id}/test-clips`, { method: "DELETE" }); toast(`Deleted ${d.deleted} test file(s)`); box.remove(); }));
+    } catch (e) { b.disabled = false; b.textContent = "Make test clip"; throw e; }
+  }));
   $("#d-deep")?.addEventListener("click", () => run(async () => {
     const b = $("#d-deep"); b.disabled = true; b.textContent = "Reading video headers…";
     try { await api(`/api/files/${f.id}/deep-check`, { method: "POST" }); showDetail(f.id); }
