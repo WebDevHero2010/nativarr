@@ -159,7 +159,9 @@ def run_bulk(scope: str = "4k", only_new: bool = True) -> None:
         todo = []
         for r in db.rows("SELECT id, path, probe FROM files WHERE probe IS NOT NULL"):
             info = json.loads(r["probe"])
-            if _in_scope(info, scope) and not (only_new and info.get("deep")):
+            old = info.get("deep") or {}
+            fresh = old.get("ok") and "header_mismatch" in old  # checks from older versions lack this
+            if _in_scope(info, scope) and not (only_new and fresh):
                 todo.append(r)
         bulk["total"] = len(todo)
         s = config.load()

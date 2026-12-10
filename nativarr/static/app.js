@@ -295,6 +295,7 @@ function deepHtml(d) {
     <div>Level</div><div>${esc(d.level)}</div><div>Coded size</div><div>${esc(d.coded_size)}</div>
     <div>Hidden Dolby Vision</div><div>${yes(d.dolby_vision_rpu)}${d.dolby_vision_el ? " (with enhancement layer)" : ""}</div>
     <div>HDR10+ / T.35 data</div><div>${yes(d.t35_metadata)}</div>
+    <div>Stored headers match stream</div><div>${!("header_mismatch" in d) ? '<span class="muted">Not checked (run the deep check again)</span>' : d.header_mismatch.length ? "<b>No</b>: " + esc(d.header_mismatch.join("; ")) : "Yes"}</div>
     <div>NAL unit types</div><div class="muted">${esc(Object.entries(d.nal_types).map(([k, v]) => k + "×" + v).join(", "))}</div></div>`;
 }
 async function showDetail(id) {
