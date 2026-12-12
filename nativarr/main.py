@@ -17,7 +17,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import (__version__, analyze, config, converter, db, headers, playback, plex, posters, probe, profiles,
-               renamer, scanner, testclip, updates)
+               remote, renamer, scanner, testclip, updates)
 
 logging.basicConfig(level=os.environ.get("NATIVARR_LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -34,7 +34,8 @@ app = FastAPI(title="Nativarr", version=__version__)
 
 @app.middleware("http")
 async def basic_auth(request: Request, call_next):
-    if PASSWORD and request.url.path != "/health":
+    # Remote workers use their own token (checked in each /api/worker/ route), not the dashboard password.
+    if PASSWORD and request.url.path != "/health" and not request.url.path.startswith("/api/worker/"):
         header = request.headers.get("authorization", "")
         ok = False
         if header.lower().startswith("basic "):
@@ -83,6 +84,7 @@ def status():
     return {"version": __version__, "now": time.time(), "scan": scanner.state, "worker": converter.state,
             "deep": headers.bulk, "playback": playback.state, "update": updates.state,
             "libraries": len(s.libraries), "plex": plex.configured(s),
+            "workers_online": len(remote.online()),
             "profile": profiles.get(s.device_profile).get("name")}
 
 
@@ -342,6 +344,7 @@ def scan_stop():
 @app.get("/api/settings")
 def get_settings():
     data = config.load().model_dump()
+    data.pop("worker_token", None)  # shown on the Workers page instead
     if data["plex_token"]:
         data["plex_token"] = TOKEN_MASK
     return data
@@ -352,6 +355,7 @@ def put_settings(data: dict = Body(...)):
     current = config.load()
     if data.get("plex_token") == TOKEN_MASK:
         data["plex_token"] = current.plex_token
+    data.pop("worker_token", None)  # only changed with "New token" on the Workers page
     try:
         new = config.Settings.model_validate({**current.model_dump(), **data})
     except ValueError as e:
@@ -453,8 +457,9 @@ def rename_undo(rid: int):
 
 @app.get("/api/jobs")
 def jobs(limit: int = 200):
-    return db.rows("SELECT * FROM jobs ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, "
-                   "COALESCE(finished_at, created_at) DESC LIMIT ?", (limit,))
+    return db.rows("SELECT jobs.*, workers.name AS worker_name FROM jobs LEFT JOIN workers ON workers.id=jobs.worker "
+                   "ORDER BY CASE jobs.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, "
+                   "COALESCE(jobs.finished_at, jobs.created_at) DESC LIMIT ?", (limit,))
 
 
 @app.post("/api/jobs")
@@ -493,3 +498,93 @@ def resume():
 @app.post("/api/encoders/detect")
 def encoders():
     return {"available": converter.detect_encoders()}
+
+
+# ---------------------------------------------------------------- remote workers
+
+def _worker_call(request: Request, fn, *args):
+    if not remote.token_ok(request.headers.get("authorization", "")):
+        raise HTTPException(401, "Wrong worker token. Copy it again from the Workers page in Nativarr.")
+    try:
+        return fn(*args)
+    except remote.WorkerError as e:
+        raise HTTPException(409, str(e)) from e
+
+
+@app.post("/api/worker/hello")
+def worker_hello(request: Request, data: dict = Body(...)):
+    address = request.client.host if request.client else ""
+    return _worker_call(request, remote.hello, data, address)
+
+
+@app.post("/api/worker/claim")
+def worker_claim(request: Request, data: dict = Body(...)):
+    return _worker_call(request, remote.claim, str(data.get("worker_id", "")))
+
+
+@app.post("/api/worker/progress")
+def worker_progress(request: Request, data: dict = Body(...)):
+    pct = data.get("progress")
+    return _worker_call(request, remote.progress, str(data.get("worker_id", "")), int(data.get("job_id", 0)),
+                        float(pct) if pct is not None else None, data.get("message"), data.get("encoder"))
+
+
+@app.post("/api/worker/complete")
+def worker_complete(request: Request, data: dict = Body(...)):
+    return _worker_call(request, remote.complete, str(data.get("worker_id", "")), int(data.get("job_id", 0)),
+                        data.get("encoder"))
+
+
+@app.post("/api/worker/too-big")
+def worker_too_big(request: Request, data: dict = Body(...)):
+    return _worker_call(request, remote.too_big, str(data.get("worker_id", "")), int(data.get("job_id", 0)),
+                        int(data.get("new_size", 0)))
+
+
+@app.post("/api/worker/release")
+def worker_release(request: Request, data: dict = Body(...)):
+    return _worker_call(request, remote.release, str(data.get("worker_id", "")), int(data.get("job_id", 0)))
+
+
+@app.post("/api/worker/fail")
+def worker_fail(request: Request, data: dict = Body(...)):
+    return _worker_call(request, remote.fail, str(data.get("worker_id", "")), int(data.get("job_id", 0)),
+                        str(data.get("message") or ""))
+
+
+@app.get("/api/workers")
+def workers():
+    s = config.load()
+    return {"workers": remote.listing(), "token": remote.token(), "media_root": remote.media_root(s),
+            "nas_converts_with_workers": s.nas_converts_with_workers, "lease_seconds": remote.LEASE_SECONDS}
+
+
+@app.post("/api/workers/token")
+def workers_new_token():
+    return {"token": remote.new_token()}
+
+
+@app.put("/api/workers/settings")
+def workers_settings(data: dict = Body(...)):
+    s = config.load().model_copy(update={"nas_converts_with_workers": bool(data.get("nas_converts_with_workers"))})
+    config.save(s)
+    converter._wake.set()
+    return {"nas_converts_with_workers": s.nas_converts_with_workers}
+
+
+@app.post("/api/workers/{wid}/pause")
+def worker_pause(wid: str):
+    remote.set_paused(wid, True)
+    return {"ok": True}
+
+
+@app.post("/api/workers/{wid}/resume")
+def worker_resume(wid: str):
+    remote.set_paused(wid, False)
+    return {"ok": True}
+
+
+@app.delete("/api/workers/{wid}")
+def worker_remove(wid: str):
+    remote.remove(wid)
+    return {"ok": True}

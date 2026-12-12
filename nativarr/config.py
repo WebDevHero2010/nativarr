@@ -46,13 +46,16 @@ class Settings(BaseModel):
     min_savings_percent: int = 20
 
     # Conversion
-    encoder: Literal["auto", "hevc_nvenc", "hevc_vaapi", "hevc_qsv", "libx265"] = "auto"
+    encoder: Literal["auto", "hevc_nvenc", "hevc_amf", "hevc_vaapi", "hevc_qsv", "libx265"] = "auto"
     quality: int = 24  # VAAPI/QSV quantizer; libx265 uses quality - 2 as CRF
     vaapi_device: str = "/dev/dri/renderD128"  # preferred GPU; others are tried if it doesn't work
     schedule_enabled: bool = True
     schedule_start: str = "01:00"
     schedule_end: str = "07:00"
     pause_when_streaming: bool = True
+    # Remote workers (other computers that convert for this NAS)
+    worker_token: str = ""  # created the first time the Workers page is opened
+    nas_converts_with_workers: bool = False  # False: the NAS leaves conversions to workers while one is online
     backup_dir: str = ""  # empty = originals are replaced, not kept
 
     # Renaming

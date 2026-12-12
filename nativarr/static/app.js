@@ -34,7 +34,7 @@ function show(tab) {
   current = tab;
   $$("#tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
   $$(".tab").forEach((s) => s.classList.toggle("active", s.id === tab));
-  ({ overview: loadOverview, library: loadFiles, rename: loadRenames, convert: loadJobs, playback: loadPlayback, settings: loadSettings })[tab]?.();
+  ({ overview: loadOverview, library: loadFiles, rename: loadRenames, convert: () => { loadJobs(); loadWorkers(); }, playback: loadPlayback, settings: loadSettings })[tab]?.();
   history.replaceState(null, "", "#" + tab);
 }
 $$("#tabs button").forEach((b) => b.addEventListener("click", () => show(b.dataset.tab)));
@@ -154,7 +154,11 @@ async function pollStatus() {
       lastSummaryAt = Date.now(); loadOverview();
     }
     lastScanRunning = scanning;
-    if (current === "convert") renderWorker(s.worker);
+    if (current === "convert") {
+      renderWorker(s.worker);
+      if (Date.now() - (loadWorkers.at || 0) > 5000) { loadWorkers.at = Date.now(); loadWorkers(); }
+      if (s.workers_online && s.worker.status !== "running") loadJobs(true);
+    }
     if (current === "playback" && Date.now() - (loadPlayback.at || 0) > 15000) { loadPlayback.at = Date.now(); loadPlayback(); }
     renderDeep(s.deep);
     if (s.deep.running) scanning = true;
@@ -423,7 +427,7 @@ $("#apply-btn").addEventListener("click", () => run(async () => {
 $("#dismiss-btn").addEventListener("click", () => run(async () => { await api("/api/renames/dismiss", { method: "POST", body: { ids: [...rsel] } }); loadRenames(); }));
 
 // ------------------------------------------------------------------ convert
-const ENCODER_LABEL = { hevc_nvenc: "NVIDIA NVENC", hevc_vaapi: "GPU (VAAPI)", hevc_qsv: "Intel Quick Sync (QSV)", libx265: "Software x265" };
+const ENCODER_LABEL = { hevc_nvenc: "NVIDIA NVENC", hevc_amf: "AMD AMF", hevc_vaapi: "GPU (VAAPI)", hevc_qsv: "Intel Quick Sync (QSV)", libx265: "Software x265" };
 function renderWorker(w) {
   const label = { idle: "Idle", running: "Converting", waiting: "Waiting" }[w.status] || w.status;
   const hw = w.hardware?.length ? w.hardware.join(", ") : "No GPU found, so conversions use the CPU (slow)";
@@ -455,7 +459,7 @@ async function loadJobs(quiet) {
   try {
     const jobs = await api("/api/jobs");
     $("#job-table tbody").innerHTML = jobs.map((j) => `<tr>
-      <td class="name"><div class="f">${esc(j.path.split("/").pop())}</div><div class="d">${j.kind === "repair" ? "Repair (no re-encode)" : "Convert to HEVC"}</div></td>
+      <td class="name"><div class="f">${esc(j.path.split("/").pop())}</div><div class="d">${j.kind === "repair" ? "Repair (no re-encode)" : "Convert to HEVC"}${j.worker_name && j.status !== "queued" ? ` · on ${esc(j.worker_name)}` : ""}</div></td>
       <td>${(j.status === "running" && (j.message || "").startsWith("Paused")) ? `<span class="pill warning">paused</span>` : `<span class="pill ${j.status}">${j.status}</span>`}</td>
       <td>${j.status === "running" ? `<div class="bar"><div style="width:${j.progress}%"></div></div><span class="muted">${j.progress.toFixed(0)}%</span>` : ""}</td>
       <td>${jobResult(j)}</td>
@@ -471,6 +475,66 @@ $("#queue-all").addEventListener("click", () => run(async () => {
 }));
 $("#pause-btn").addEventListener("click", () => run(async () => { await api($("#pause-btn").dataset.paused ? "/api/queue/resume" : "/api/queue/pause", { method: "POST" }); pollStatus(); }));
 $("#clear-btn").addEventListener("click", () => run(async () => { await api("/api/jobs/finished", { method: "DELETE" }); loadJobs(); }));
+
+// ------------------------------------------------------------------ remote workers
+let workerToken = "";
+function since(ts) {
+  const s = Math.max(0, Date.now() / 1000 - (ts || 0));
+  return s < 90 ? "just now" : s < 5400 ? `${Math.round(s / 60)} min ago` : s < 172800 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} days ago`;
+}
+async function loadWorkers() {
+  const r = await api("/api/workers");
+  workerToken = r.token;
+  $("#w-addr").textContent = location.origin;
+  $("#w-root").textContent = r.media_root || "(add a library first)";
+  if ($("#w-token").dataset.shown) $("#w-token").textContent = r.token;
+  $("#nas-converts").checked = r.nas_converts_with_workers;
+  $("#remote-intro").classList.toggle("hidden", r.workers.length > 0);
+  $("#worker-list").innerHTML = r.workers.map((w) => {
+    const job = w.job;
+    const state = !w.online ? `Offline · last seen ${since(w.last_seen)}` : w.paused ? "Paused from here" : (w.status || "Online");
+    return `<div class="worker">
+      <div class="name"><span class="odot ${w.online ? "on" : ""}"></span>${esc(w.name)} <span class="muted" style="font-weight:400">${esc(w.platform || "")}</span>${w.paused ? ' <span class="pill warning">paused</span>' : ""}</div>
+      <div class="acts">${w.paused ? `<button class="small" data-wact="resume" data-id="${esc(w.id)}">Resume</button>` : `<button class="small" data-wact="pause" data-id="${esc(w.id)}">Pause</button>`}
+        <button class="small danger" data-wact="remove" data-id="${esc(w.id)}" data-name="${esc(w.name)}">Remove</button></div>
+      <div class="muted">${esc((w.hardware || []).join(", ") || "Hardware unknown")} · v${esc(w.version || "?")}</div>
+      <div>${job && w.online ? `<span class="bar"><div style="width:${job.progress}%"></div></span>${job.progress.toFixed(0)}% · ${esc(job.path.split("/").pop())}` : `<span class="muted">${esc(state)}</span>`}
+        ${w.done ? `<span class="muted"> · ${num(w.done)} converted, ${gb(w.saved)} saved</span>` : ""}</div>
+    </div>`;
+  }).join("");
+  $$("#worker-list [data-wact]").forEach((b) => b.addEventListener("click", () => run(async () => {
+    const { wact, id, name } = b.dataset;
+    if (wact === "remove") {
+      if (!confirm(`Remove ${name}? A file it's converting goes back in the queue. If the worker is still running, it reconnects and shows up again.`)) return;
+      await api(`/api/workers/${encodeURIComponent(id)}`, { method: "DELETE" });
+    } else await api(`/api/workers/${encodeURIComponent(id)}/${wact}`, { method: "POST" });
+    loadWorkers(); loadJobs(true);
+  })));
+}
+$("#add-worker-btn").addEventListener("click", () => { $("#add-worker").classList.toggle("hidden"); loadWorkers(); });
+$("#w-token-show").addEventListener("click", () => {
+  const el = $("#w-token"), shown = !el.dataset.shown;
+  el.dataset.shown = shown ? "1" : ""; el.textContent = shown ? workerToken : "••••••••••••";
+  $("#w-token-show").textContent = shown ? "Hide" : "Show";
+});
+$("#w-token-new").addEventListener("click", () => run(async () => {
+  if (!confirm("Make a new worker token? Workers using the old one stop until you paste the new token into them.")) return;
+  workerToken = (await api("/api/workers/token", { method: "POST" })).token;
+  $("#w-token").dataset.shown = "1"; $("#w-token").textContent = workerToken; $("#w-token-show").textContent = "Hide";
+  toast("New token made. Paste it into your workers.");
+}));
+$$("#add-worker [data-copy]").forEach((b) => b.addEventListener("click", () => run(async () => {
+  const text = b.dataset.copy === "w-token" ? workerToken : $("#" + b.dataset.copy).textContent;
+  try { await navigator.clipboard.writeText(text); toast("Copied"); }
+  catch { // clipboard needs https; fall back to selecting the text
+    const el = $("#" + b.dataset.copy); el.textContent = text; el.dataset.shown = b.dataset.copy === "w-token" ? "1" : "";
+    getSelection().selectAllChildren(el); toast("Press Ctrl+C to copy");
+  }
+})));
+$("#nas-converts").addEventListener("change", (e) => run(async () => {
+  await api("/api/workers/settings", { method: "PUT", body: { nas_converts_with_workers: e.target.checked } });
+  toast(e.target.checked ? "The NAS keeps converting alongside workers" : "The NAS leaves conversions to online workers");
+}));
 
 // ------------------------------------------------------------------ playback history
 const DECISION = { "direct play": ["ok", "Direct play"], copy: ["info", "Direct stream"], transcode: ["transcode", "Transcode"] };

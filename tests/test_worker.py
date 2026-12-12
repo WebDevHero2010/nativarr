@@ -1,0 +1,259 @@
+"""Server and remote worker together: the worker reads the library through a "share" (a symlink standing in
+for \\\\nas\\Plex), encodes, copies the result back, and the server checks it and swaps it in."""
+import os
+import threading
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from conftest import HAS_FFMPEG, make_video
+
+pytestmark = pytest.mark.skipif(not HAS_FFMPEG, reason="ffmpeg not installed")
+
+
+@pytest.fixture()
+def setup(env, monkeypatch):
+    from nativarr import config, converter, main, remote, scanner, worker
+    media = env / "media"
+    movies = media / "Movies"
+    make_video(movies / "Big (2019)" / "Big (2019).mp4", seconds=4, size="640x360", subs="mov_text")
+    share = env / "share"                      # how the worker computer sees the NAS's /media
+    os.symlink(media, share)
+    s = config.Settings(libraries=[config.Library(path=str(movies), type="movies")], min_file_size_mb=0,
+                        encoder="libx265", schedule_enabled=False, min_savings_percent=0,
+                        pause_when_streaming=False)
+    config.save(s)
+    scanner.run_scan()
+    monkeypatch.setattr(converter, "state", {**converter.state, "encoders_available": ["libx265"], "paused": False})
+    monkeypatch.setattr(worker, "REPORT_EVERY", 0.0)
+    monkeypatch.setattr(worker, "PAUSE_POLL", 0.2)
+    client = TestClient(main.app)
+    tok = remote.token()
+    cfg = worker.WorkerConfig(server="http://testserver", token=tok, name="Laptop",
+                              mappings=[worker.Mapping(str(media), str(share))], temp_dir=str(env / "worker-temp"),
+                              encoder="libx265")
+    w = worker.Worker(cfg, server=worker.Server(cfg, client=client))
+    w.encoders = ["libx265"]
+    w.hardware = ["Test CPU"]
+    return {"env": env, "movies": movies, "client": client, "worker": w, "cfg": cfg}
+
+
+def _queue():
+    from nativarr import converter, db
+    f = db.one("SELECT * FROM files")
+    converter.enqueue([f["id"]])
+    return db.one("SELECT * FROM jobs")
+
+
+def _claim(w):
+    w.hello()
+    answer = w.server.call("claim")
+    assert answer["job"], answer
+    return answer["job"]
+
+
+def test_path_mapping():
+    from nativarr.worker import Mapping, to_local
+    maps = [Mapping("/media", r"\\192.168.1.81\Plex")]
+    assert to_local("/media/Movies/A (2000)/a.mkv", maps) == r"\\192.168.1.81\Plex\Movies\A (2000)\a.mkv"
+    assert to_local("/mediax/a.mkv", maps) is None
+    assert to_local("/media/TV/S/e.mkv", [Mapping("/media", "/mnt/plex/")]) == "/mnt/plex/TV/S/e.mkv"
+    # the longest matching folder wins
+    maps2 = [Mapping("/media", "/a"), Mapping("/media/TV", "/b")]
+    assert to_local("/media/TV/x.mkv", maps2) == "/b/x.mkv"
+
+
+def test_worker_converts_and_server_swaps_in(setup):
+    from nativarr import db, probe
+    w = setup["worker"]
+    _queue()
+    job = _claim(w)
+    assert db.one("SELECT status, worker FROM jobs")["worker"] == w.cfg.id
+    w.run_job(job)
+    j = db.one("SELECT * FROM jobs")
+    assert j["status"] == "done", j
+    out = setup["movies"] / "Big (2019)" / "Big (2019).mp4"
+    info = probe.probe(str(out))
+    assert info["video"][0]["codec"] == "hevc"
+    assert len(info["audio"]) == 1 and len(info["subtitles"]) == 1
+    assert not [p for p in os.listdir(out.parent) if p.startswith(".nativarr")]  # no leftovers on the NAS
+    assert not list((setup["env"] / "worker-temp").glob("*"))                     # or on the worker
+    wk = db.one("SELECT * FROM workers")
+    assert wk["done"] == 1 and wk["job_id"] is None
+    listing = setup["client"].get("/api/workers").json()
+    assert listing["workers"][0]["name"] == "Laptop" and listing["workers"][0]["online"]
+    assert setup["client"].get("/api/jobs").json()[0]["worker_name"] == "Laptop"
+
+
+def test_wrong_token_is_refused(setup):
+    from nativarr import worker
+    cfg = setup["cfg"]
+    bad = worker.WorkerConfig(server=cfg.server, token="nope", mappings=cfg.mappings)
+    srv = worker.Server(bad, client=setup["client"])
+    with pytest.raises(worker.ServerError, match="token"):
+        srv.call("hello", id="x", name="x")
+
+
+def test_worker_token_skips_dashboard_password(setup, monkeypatch):
+    from nativarr import main
+    monkeypatch.setattr(main, "PASSWORD", "secret")
+    assert setup["client"].get("/api/status").status_code == 401
+    setup["worker"].hello()  # token auth still works
+
+
+def test_cancel_on_nas_stops_worker(setup):
+    from nativarr import converter, db
+    w = setup["worker"]
+    job_row = _queue()
+    job = _claim(w)
+
+    class CancelOnce:
+        done = False
+
+        def hold_reason(self):
+            return None
+
+        def busy(self, b):
+            pass
+
+        def changed(self, state):
+            if state["status"] == "working" and state.get("progress") and not self.done:
+                self.done = True
+                converter.cancel(job_row["id"])
+
+    w.hooks = CancelOnce()
+    w.run_job(job)
+    j = db.one("SELECT * FROM jobs")
+    assert j["status"] == "cancelled", j
+    original = setup["movies"] / "Big (2019)" / "Big (2019).mp4"
+    assert probe_codec(original) == "h264"  # untouched
+    assert not [p for p in os.listdir(original.parent) if p.startswith(".nativarr")]
+
+
+def probe_codec(path):
+    from nativarr import probe
+    return probe.probe(str(path))["video"][0]["codec"]
+
+
+def test_pause_from_nas_then_resume(setup):
+    from nativarr import converter, db
+    w = setup["worker"]
+    _queue()
+    job = _claim(w)
+    converter.state["paused"] = True
+    seen = []
+
+    class Watch:
+        def hold_reason(self):
+            return None
+
+        def busy(self, b):
+            pass
+
+        def changed(self, state):
+            seen.append(state["status"])
+
+    w.hooks = Watch()
+    threading.Timer(1.0, lambda: converter.state.update(paused=False)).start()
+    w.run_job(job)
+    assert "paused" in seen
+    assert db.one("SELECT status FROM jobs")["status"] == "done"
+
+
+def test_quiet_worker_loses_its_job(setup):
+    from nativarr import db, remote
+    w = setup["worker"]
+    _queue()
+    job = _claim(w)
+    staged = setup["movies"] / "Big (2019)" / job["staged_name"]
+    staged.write_bytes(b"partial")
+    db.execute("UPDATE jobs SET lease_until=?", (time.time() - 1,))
+    assert remote.reap() == 1
+    j = db.one("SELECT * FROM jobs")
+    assert j["status"] == "queued" and j["worker"] is None and "stopped responding" in j["message"]
+    assert not staged.exists()
+    # The old worker's next report is told to stop.
+    from nativarr.worker import Cancelled
+    with pytest.raises(Cancelled):
+        w._report(job["id"], 50, "", "libx265")
+
+
+def test_nas_leaves_conversions_to_online_workers(setup):
+    from nativarr import config, converter, db
+    _queue()
+    s = config.load()
+    assert converter.next_job(s)[0] is not None   # no worker yet: the NAS converts
+    setup["worker"].hello()
+    job, note = converter.next_job(s)
+    assert job is None and "workers" in note
+    f = db.one("SELECT id FROM files")
+    db.execute("DELETE FROM jobs")
+    converter.enqueue([f["id"]], kind="repair")
+    assert converter.next_job(s)[0]["kind"] == "repair"   # repairs stay on the NAS
+    config.save(s.model_copy(update={"nas_converts_with_workers": True}))
+    db.execute("DELETE FROM jobs")
+    _queue()
+    assert converter.next_job(config.load())[0] is not None
+
+
+def test_worker_never_gets_repairs_or_paused(setup):
+    from nativarr import converter, db, remote
+    w = setup["worker"]
+    w.hello()
+    f = db.one("SELECT id FROM files")
+    converter.enqueue([f["id"]], kind="repair")
+    assert w.server.call("claim")["job"] is None
+    db.execute("DELETE FROM jobs")
+    _queue()
+    remote.set_paused(w.cfg.id, True)
+    answer = w.server.call("claim")
+    assert answer["job"] is None and "Paused" in answer["reason"]
+
+
+def test_too_big_result_is_not_uploaded(setup):
+    from nativarr import config, db
+    config.save(config.load().model_copy(update={"min_savings_percent": 99}))
+    w = setup["worker"]
+    _queue()
+    job = _claim(w)
+    w.run_job(job)
+    j = db.one("SELECT * FROM jobs")
+    assert j["status"] == "skipped", j
+    assert db.one("SELECT no_convert FROM files")["no_convert"] == 1
+    assert probe_codec(setup["movies"] / "Big (2019)" / "Big (2019).mp4") == "h264"
+
+
+def test_unreachable_share_fails_clearly(setup):
+    from nativarr import db, worker
+    w = setup["worker"]
+    w.cfg.mappings = [worker.Mapping(str(setup["env"] / "media"), str(setup["env"] / "missing"))]
+    _queue()
+    job = _claim(w)
+    w.run_job(job)
+    j = db.one("SELECT * FROM jobs")
+    assert j["status"] == "failed" and "can't open" in j["message"]
+
+
+def test_quitting_worker_hands_its_job_back(setup):
+    from nativarr import db
+    w = setup["worker"]
+    _queue()
+    job = _claim(w)
+
+    class StopSoon:
+        def hold_reason(self):
+            return None
+
+        def busy(self, b):
+            pass
+
+        def changed(self, state):
+            if state["status"] == "working" and state.get("progress"):
+                w.stop()
+
+    w.hooks = StopSoon()
+    w.run_job(job)
+    j = db.one("SELECT * FROM jobs")
+    assert j["status"] == "queued" and j["worker"] is None and "stopped" in j["message"], j
+    assert not db.one("SELECT * FROM workers WHERE last_seen > ?", (db.now() - 60,))  # shown offline

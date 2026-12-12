@@ -69,6 +69,23 @@ CREATE TABLE IF NOT EXISTS jobs (
     started_at REAL,
     finished_at REAL
 );
+
+CREATE TABLE IF NOT EXISTS workers (
+    id TEXT PRIMARY KEY,          -- chosen by the worker and kept in its own settings
+    name TEXT,
+    platform TEXT,
+    version TEXT,
+    hardware TEXT,                -- JSON list, e.g. ["NVIDIA GPU (NVENC)"]
+    encoders TEXT,                -- JSON list of encoders that work on that machine
+    address TEXT,
+    status TEXT,                  -- what the worker last said it was doing
+    job_id INTEGER,
+    paused INTEGER DEFAULT 0,     -- paused from the Workers page
+    done INTEGER DEFAULT 0,
+    saved INTEGER DEFAULT 0,      -- bytes saved by this worker's conversions
+    first_seen REAL,
+    last_seen REAL
+);
 """
 
 
@@ -113,14 +130,18 @@ def init() -> None:
         jcols = {r[1] for r in c.execute("PRAGMA table_info(jobs)")}
         if "kind" not in jcols:
             c.execute("ALTER TABLE jobs ADD COLUMN kind TEXT DEFAULT 'convert'")
+        if "worker" not in jcols:  # 0.6.0: remote workers
+            c.execute("ALTER TABLE jobs ADD COLUMN worker TEXT")
+            c.execute("ALTER TABLE jobs ADD COLUMN lease_until REAL")
         version = c.execute("PRAGMA user_version").fetchone()[0]
         if version < 1:
             # 0.5.8: conversions are now capped below the original's bitrate, so files skipped before
             # (often because the old fixed-quality encode came out bigger) get another chance.
             c.execute("UPDATE files SET no_convert=0")
             c.execute("PRAGMA user_version=1")
-        # Jobs that were running when the app stopped go back to the queue.
-        c.execute("UPDATE jobs SET status='queued', progress=0 WHERE status='running'")
+        # Jobs that were running here when the app stopped go back to the queue. Jobs on a remote worker
+        # keep going: the worker is still encoding and reports back, or its lease runs out.
+        c.execute("UPDATE jobs SET status='queued', progress=0 WHERE status='running' AND worker IS NULL")
 
 
 def rows(sql: str, params: tuple | list = ()) -> list[dict[str, Any]]:

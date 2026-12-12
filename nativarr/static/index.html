@@ -138,6 +138,27 @@
   <!-- Convert -->
   <section id="convert" class="tab">
     <div class="card" id="worker-card"></div>
+    <div class="card" id="remote-card">
+      <div class="card-head">
+        <h3>Remote workers</h3>
+        <button id="add-worker-btn" class="small">Add a worker</button>
+      </div>
+      <p class="muted" id="remote-intro">Let a PC with a good graphics card do the converting. It reads each file over the network, converts it, and sends it back. Nativarr checks the result here before it replaces anything.</p>
+      <div id="worker-list"></div>
+      <div id="add-worker" class="hidden">
+        <h4>1. Install the worker</h4>
+        <p><b>Windows:</b> download <a href="https://github.com/WebDevHero2010/nativarr/releases/latest" target="_blank" rel="noopener">Nativarr Worker for Windows</a>, unzip it, and run <code>Nativarr Worker.exe</code>. If Windows shows “Windows protected your PC”, click <b>More info</b> → <b>Run anyway</b>. That warning appears because the app isn't code-signed.</p>
+        <p><b>Linux / Docker:</b> run the same image with <code>NATIVARR_MODE=worker</code>; see the <a href="https://github.com/WebDevHero2010/nativarr#remote-workers" target="_blank" rel="noopener">README</a>.</p>
+        <h4>2. Connect it</h4>
+        <div class="kv"><span>Nativarr address</span><code id="w-addr"></code><button class="small" data-copy="w-addr">Copy</button></div>
+        <div class="kv"><span>Worker token</span><code id="w-token" class="secret">••••••••••••</code>
+          <button class="small" id="w-token-show">Show</button><button class="small" data-copy="w-token">Copy</button>
+          <button class="small danger" id="w-token-new" title="Workers using the old token stop until you give them the new one">New token</button></div>
+        <div class="kv"><span>Media folder here</span><code id="w-root"></code><span class="muted">On Windows, set it to the same folder on the network share, for example <code>\\NAS-IP\Plex</code>.</span></div>
+        <p class="muted">Treat the token like a password: anyone with it can send files to Nativarr to check and swap in.</p>
+      </div>
+      <label class="check" style="margin-top:10px"><input type="checkbox" id="nas-converts"> Keep converting here too while a worker is online (normally the NAS does only repairs then, and leaves conversions to the faster worker)</label>
+    </div>
     <div class="row">
       <button id="queue-all" class="primary">Queue all space-saving candidates</button>
       <button id="pause-btn">Pause</button>

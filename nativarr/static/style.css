@@ -125,3 +125,17 @@ button.danger:hover:not(:disabled) { border-color: var(--bad); background: #f851
 .poster.big { width: 80px; height: 120px; flex: none; background-size: 28px; }
 .detail-head { display: flex; gap: 16px; align-items: flex-start; margin-bottom: 12px; padding-right: 40px; }
 .detail-head h3 { margin: 4px 0 0; }
+
+/* remote workers */
+.card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.card-head h3 { margin: 0; }
+#remote-card p { margin: 8px 0; }
+.worker { display: grid; grid-template-columns: 1fr auto; gap: 4px 14px; padding: 10px 0; border-top: 1px solid var(--border); }
+.worker .name { font-weight: 600; display: flex; align-items: center; gap: 8px; }
+.worker .acts { grid-row: span 3; display: flex; gap: 6px; align-items: start; }
+.worker .bar { max-width: 320px; display: inline-block; vertical-align: middle; width: 200px; margin-right: 8px; }
+.odot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); display: inline-block; }
+.odot.on { background: var(--ok); box-shadow: 0 0 0 3px #3fb95022; }
+.kv { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 6px 0; }
+.kv > span:first-child { min-width: 140px; color: var(--muted); }
+.kv code { background: var(--panel2); border: 1px solid var(--border); padding: 3px 8px; border-radius: 6px; word-break: break-all; }

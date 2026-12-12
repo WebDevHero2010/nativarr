@@ -1,0 +1,567 @@
+"""Remote worker: converts videos for a Nativarr server on another computer.
+
+The same code runs in the Windows app (nativarr/winapp.py) and in Docker (NATIVARR_MODE=worker).
+It asks the server for a job, reads the original over the network share, encodes on this machine's GPU
+into a local temp folder, copies the result next to the original, and lets the server check it and swap it in.
+
+Run from a shell:  python -m nativarr.worker --server http://192.168.1.81:8484 --token ... --map /media=/media
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import platform
+import shutil
+import socket
+import subprocess
+import threading
+import time
+import uuid
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+import httpx
+
+from . import __version__, config, converter, probe
+
+log = logging.getLogger("nativarr.worker")
+
+REPORT_EVERY = 5.0        # seconds between progress reports (each one renews the job's lease)
+IDLE_WAIT = 30.0          # seconds between asks when there's nothing to do
+PAUSE_POLL = 10.0         # seconds between checks while paused
+COPY_CHUNK = 8 * 1024 * 1024
+ENCODE_SHARE = 95.0       # the progress bar's first 95% is encoding, the rest copying to the NAS
+
+
+# ---------------------------------------------------------------- settings
+
+@dataclass
+class Mapping:
+    nas: str      # folder as the server sees it, e.g. /media
+    local: str    # same folder on this computer, e.g. \\192.168.1.81\Plex
+
+
+@dataclass
+class WorkerConfig:
+    server: str = ""
+    token: str = ""
+    name: str = field(default_factory=lambda: socket.gethostname() or "Worker")
+    id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    mappings: list[Mapping] = field(default_factory=list)
+    encoder: str = "auto"
+    temp_dir: str = ""            # empty: a folder in the user's temp directory
+    pause_on_battery: bool = True
+    start_with_windows: bool = True
+
+    @classmethod
+    def load(cls, path: Path) -> "WorkerConfig":
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return cls()
+        data["mappings"] = [Mapping(**m) for m in data.get("mappings") or []]
+        known = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        return cls(**known)
+
+    def save(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+
+    def temp_folder(self) -> Path:
+        import tempfile
+        return Path(self.temp_dir) if self.temp_dir else Path(tempfile.gettempdir()) / "Nativarr Worker"
+
+
+def to_local(nas_path: str, mappings: list[Mapping]) -> str | None:
+    """Turn a path on the server (/media/Movies/x.mkv) into the same file here (\\\\nas\\Plex\\Movies\\x.mkv)."""
+    for m in sorted(mappings, key=lambda m: len(m.nas), reverse=True):
+        prefix = m.nas.rstrip("/")
+        if nas_path == prefix or nas_path.startswith(prefix + "/"):
+            rest = [p for p in nas_path[len(prefix):].split("/") if p]
+            local = m.local.rstrip("/\\")
+            if not rest:
+                return local
+            sep = "\\" if "\\" in local or (os.name == "nt" and not local.startswith("/")) else "/"
+            return local + sep + sep.join(rest)
+    return None
+
+
+# ---------------------------------------------------------------- server connection
+
+class ServerError(Exception):
+    pass
+
+
+class Server:
+    def __init__(self, cfg: WorkerConfig, client: httpx.Client | None = None):
+        self.cfg = cfg
+        base = cfg.server.strip().rstrip("/")
+        if base and "://" not in base:
+            base = "http://" + base
+        self.client = client or httpx.Client(base_url=base, timeout=httpx.Timeout(30, read=600))
+        self.headers = {"Authorization": f"Bearer {cfg.token.strip()}"}
+
+    def call(self, route: str, **data: Any) -> dict[str, Any]:
+        data.setdefault("worker_id", self.cfg.id)
+        try:
+            r = self.client.post(f"/api/worker/{route}", json=data, headers=self.headers)
+        except httpx.HTTPError as e:
+            raise ServerError(f"Can't reach Nativarr at {self.cfg.server}: {e.__class__.__name__}") from e
+        if r.status_code == 401:
+            raise ServerError("The worker token is wrong. Copy it again from the Workers page in Nativarr.")
+        if r.status_code == 404:
+            raise ServerError("That address answered, but it isn't Nativarr 0.6 or newer.")
+        if r.status_code >= 400:
+            try:
+                detail = r.json().get("detail")
+            except ValueError:
+                detail = r.text[:200]
+            raise ServerError(str(detail or f"Error {r.status_code}"))
+        return r.json()
+
+
+# ---------------------------------------------------------------- the worker
+
+def gpu_names() -> list[str]:
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True,
+                             text=True, timeout=10, creationflags=probe.NO_WINDOW).stdout
+        return [line.strip() for line in out.splitlines() if line.strip()]
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+
+
+class Hooks:
+    """What the Windows app plugs in; Docker uses the defaults."""
+
+    def hold_reason(self) -> str | None:      # e.g. "running on battery": pause without asking the server
+        return None
+
+    def busy(self, busy: bool) -> None:       # e.g. keep the laptop awake while converting
+        pass
+
+    def changed(self, state: dict[str, Any]) -> None:  # e.g. update the tray icon
+        pass
+
+
+class Cancelled(Exception):
+    pass
+
+
+class Worker:
+    def __init__(self, cfg: WorkerConfig, hooks: Hooks | None = None, server: Server | None = None):
+        self.cfg = cfg
+        self.hooks = hooks or Hooks()
+        self.server = server or Server(cfg)
+        self.stop_event = threading.Event()
+        self.local_pause = False   # "Pause" in the tray menu
+        self.state: dict[str, Any] = {"status": "starting", "detail": "Starting…", "job": None, "progress": None}
+        self.settings = config.Settings(encoder=cfg.encoder if cfg.encoder in converter.ENCODER_ORDER else "auto")
+        self.encoders: list[str] = []
+        self.hardware: list[str] = []
+
+    # -- state shown in the tray / logs
+    def _set(self, status: str, detail: str, **extra: Any) -> None:
+        changed = (status, detail) != (self.state["status"], self.state["detail"])
+        self.state.update(status=status, detail=detail, **extra)
+        if changed:
+            log.info("%s: %s", status, detail)
+        self.hooks.changed(dict(self.state))
+
+    def stop(self) -> None:
+        self.stop_event.set()
+
+    def detect(self) -> None:
+        self._set("starting", "Testing this computer's video encoders…")
+        self.encoders = converter.detect_encoders(self.settings)
+        names = gpu_names() if "hevc_nvenc" in self.encoders else []
+        self.hardware = ([f"{n} (NVENC)" for n in names] or list(converter.state.get("hardware") or []))
+        if not self.hardware:
+            self.hardware = [f"{platform.processor() or 'CPU'} (software x265)"]
+
+    def hello(self) -> dict[str, Any]:
+        info = self.server.call("hello", id=self.cfg.id, name=self.cfg.name, version=__version__,
+                                platform=f"{platform.system()} {platform.release()}",
+                                hardware=self.hardware, encoders=self.encoders)
+        missing = [p for p in info.get("libraries", []) if not self._exists(to_local(p, self.cfg.mappings))]
+        if missing:
+            where = to_local(missing[0], self.cfg.mappings)
+            hint = (f"can't open {where}" if where else
+                    f"no folder on this computer is set for {missing[0]}")
+            log.warning("Library folder check: %s", hint)
+            self.state["warning"] = f"Library {missing[0]}: {hint}. Check the folder settings."
+        else:
+            self.state.pop("warning", None)
+        return info
+
+    @staticmethod
+    def _exists(path: str | None) -> bool:
+        return bool(path) and os.path.isdir(path)  # type: ignore[arg-type]
+
+    def run(self) -> None:
+        """Main loop: connect, then keep asking for work until stopped."""
+        try:
+            self.detect()
+        except Exception as e:  # keep going with software encoding
+            log.exception("Encoder detection failed: %s", e)
+        connected = False
+        backoff = 5.0
+        while not self.stop_event.is_set():
+            try:
+                if not connected:
+                    self._set("connecting", f"Connecting to {self.cfg.server}…")
+                    self.hello()
+                    connected = True
+                    backoff = 5.0
+                reason = self._local_hold()
+                if reason:
+                    self._set("paused", reason, job=None, progress=None)
+                    self.stop_event.wait(10)
+                    continue
+                answer = self.server.call("claim")
+                job = answer.get("job")
+                if not job:
+                    self._set("idle", answer.get("reason") or "Waiting for work", job=None, progress=None)
+                    self.stop_event.wait(IDLE_WAIT)
+                    continue
+                self.hooks.busy(True)
+                try:
+                    self.run_job(job)
+                finally:
+                    self.hooks.busy(False)
+                    self.state.update(job=None, progress=None)
+            except ServerError as e:
+                connected = False  # say hello again next time (also re-registers a removed worker)
+                self._set("error", str(e), job=None, progress=None)
+                self.stop_event.wait(backoff)
+                backoff = min(backoff * 2, 120)
+            except Exception as e:  # never die; report and try again later
+                log.exception("Worker loop error")
+                self._set("error", f"Unexpected error: {e}", job=None, progress=None)
+                self.stop_event.wait(30)
+        self._set("stopped", "Stopped")
+
+    def _local_hold(self) -> str | None:
+        if self.local_pause:
+            return "Paused on this computer"
+        return self.hooks.hold_reason()
+
+    # -- one job
+    def run_job(self, job: dict[str, Any]) -> None:
+        jid = int(job["id"])
+        name = os.path.basename(job["path"])
+        self._set("working", f"Starting {name}", job=name, progress=0.0)
+        src = to_local(job["path"], self.cfg.mappings)
+        if not src:
+            return self._fail(jid, f"No folder on this computer is set for {os.path.dirname(job['path'])}. "
+                                   "Add it in the worker's folder settings.")
+        if not os.path.exists(src):
+            return self._fail(jid, f"This computer can't open {src}. Check that the share is reachable "
+                                   "and the folder settings are right.")
+        try:
+            info = probe.probe(src)
+        except probe.ProbeError as e:
+            return self._fail(jid, f"Couldn't read the file: {e}")
+
+        settings = self.settings.model_copy(update={"quality": int(job.get("quality") or self.settings.quality)})
+        encoder = converter.choose_encoder(settings)
+        temp = self.cfg.temp_folder()
+        temp.mkdir(parents=True, exist_ok=True)
+        ext = converter.output_ext(src)
+        tmp = temp / f"job-{jid}{ext}"
+        need = int(info.get("size") or os.path.getsize(src))
+        free = shutil.disk_usage(temp).free
+        if free < need:
+            return self._fail(jid, f"Not enough free space for the temporary file in {temp} "
+                                   f"(needs about {need / 1e9:.1f} GB, {free / 1e9:.1f} GB free)")
+        staged = os.path.join(os.path.dirname(src), job["staged_name"])
+        try:
+            err = "ffmpeg failed"
+            ok = False
+            for cmd in converter.build_commands(src, str(tmp), encoder, settings, info):
+                code, err = self._encode(cmd, jid, info, encoder)
+                if code == 0:
+                    ok = True
+                    break
+                log.warning("Attempt failed (%s), trying the next method", (err.splitlines() or [code])[-1])
+            if not ok:
+                return self._fail(jid, err or "ffmpeg failed")
+
+            old, new = os.path.getsize(src), os.path.getsize(tmp)
+            limit = old * (1 - float(job.get("min_savings_percent", 20)) / 100)
+            if new > limit:
+                result = self._retry(lambda: self.server.call("too-big", job_id=jid, new_size=new))
+                self._set("idle", f"{name}: {result.get('message', 'kept the original')}", progress=None)
+                return
+            self._copy(tmp, staged, jid, encoder)
+            self._set("working", f"{name}: the NAS is checking the result", progress=99.9)
+            result = self._retry(lambda: self.server.call("complete", job_id=jid, encoder=encoder))
+            self._set("idle", f"{name}: {result.get('message') or result.get('status')}", progress=None)
+            self.state["last"] = {"name": name, "status": result.get("status"), "message": result.get("message")}
+        except Cancelled as e:
+            self._remove(staged)
+            if self.stop_event.is_set():  # we're quitting: hand the job back so it doesn't wait for the lease
+                try:
+                    self.server.call("release", job_id=jid)
+                except ServerError:
+                    pass
+            self._set("idle", f"{name}: {e}", progress=None)
+        except ServerError:
+            raise  # the main loop reports it; the server takes the job back when its lease runs out
+        except OSError as e:
+            self._remove(staged)
+            self._fail(jid, f"File error: {e}")
+        finally:
+            self._remove(str(tmp))
+
+    def _retry(self, call: Callable[[], dict[str, Any]], tries: int = 4) -> dict[str, Any]:
+        """After hours of encoding, don't lose the result to a short network hiccup."""
+        for attempt in range(tries):
+            try:
+                return call()
+            except ServerError as e:
+                if attempt == tries - 1 or "Can't reach" not in str(e):
+                    raise
+                log.warning("%s; trying again in 15 seconds", e)
+                self.stop_event.wait(15)
+        raise ServerError("unreachable")
+
+    def _fail(self, jid: int, message: str) -> None:
+        self._set("error", message, progress=None)
+        try:
+            self.server.call("fail", job_id=jid, message=message)
+        except ServerError as e:
+            log.warning("Couldn't report the failure: %s", e)
+
+    @staticmethod
+    def _remove(path: str) -> None:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+    def _report(self, jid: int, pct: float | None, message: str, encoder: str) -> str:
+        """Send progress. Returns the server's answer: continue, pause or cancel."""
+        try:
+            answer = self.server.call("progress", job_id=jid, progress=pct, message=message, encoder=encoder)
+        except ServerError as e:
+            log.warning("Progress report failed (will retry): %s", e)
+            return "continue"  # keep working through short network hiccups
+        if answer.get("action") == "cancel":
+            raise Cancelled(answer.get("reason") or "Cancelled on the NAS")
+        if answer.get("action") == "pause":
+            self.state["pause_reason"] = answer.get("reason")
+        return answer.get("action", "continue")
+
+    def _encode(self, cmd: list[str], jid: int, info: dict, encoder: str) -> tuple[int, str]:
+        import psutil
+        duration = float(info.get("duration") or 0)
+        fps = float((info.get("video") or [{}])[0].get("fps") or 0)
+        name = os.path.basename(cmd[cmd.index("-i") + 1])
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                encoding="utf-8", errors="replace", creationflags=probe.NO_WINDOW)
+        handle = psutil.Process(proc.pid)
+        try:  # keep the computer responsive while converting
+            handle.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 10)
+        except (psutil.Error, AttributeError):
+            pass
+        tail: list[str] = []
+
+        def read_err():
+            for line in proc.stderr:  # type: ignore[union-attr]
+                tail.append(line.rstrip())
+                del tail[:-20]
+
+        threading.Thread(target=read_err, daemon=True).start()
+        report: dict[str, str] = {}
+        last = 0.0
+        pct: float | None = 0.0
+        try:
+            for line in proc.stdout:  # type: ignore[union-attr]
+                key, sep, value = line.strip().partition("=")
+                if sep:
+                    report[key] = value
+                if key != "progress":
+                    continue
+                p, speed = converter.progress_from(report, duration, fps)
+                report = {}
+                if p is not None:
+                    pct = p * ENCODE_SHARE / 100
+                if self.stop_event.is_set():
+                    raise Cancelled("Worker stopped")
+                if time.time() - last < REPORT_EVERY and value != "end":
+                    continue
+                last = time.time()
+                note = converter.ENCODER_NAMES.get(encoder, encoder)
+                if speed and p is not None and duration:
+                    note += f" · {speed:.1f}× · about {converter._eta(duration * (1 - p / 100) / speed)} left"
+                self._set("working", f"{name}: {pct or 0:.0f}%", progress=pct)
+                action = self._report(jid, pct, note, encoder)
+                hold = self._local_hold()
+                if action == "pause" or hold:
+                    self._pause(handle, jid, pct, encoder, hold)
+        except BaseException:
+            self._kill(proc, handle)
+            raise
+        proc.wait()
+        return proc.returncode, "\n".join(tail[-5:])
+
+    def _pause(self, handle, jid: int, pct: float | None, encoder: str, hold: str | None) -> None:
+        """Freeze ffmpeg until the server and this computer both say go. Keeps reporting so the job's lease
+        stays alive."""
+        import psutil
+        try:
+            handle.suspend()
+        except psutil.Error:
+            return
+        try:
+            while not self.stop_event.is_set():
+                hold = self._local_hold()
+                if hold:
+                    self._set("paused", hold, progress=pct)
+                    action = self._report(jid, pct, f"Paused on the worker: {hold}", encoder)
+                else:
+                    action = self._report(jid, pct, "Resuming", encoder)
+                    if action != "pause":
+                        break
+                    self._set("paused", self.state.get("pause_reason") or "Paused by the NAS", progress=pct)
+                self.stop_event.wait(PAUSE_POLL)
+        finally:
+            try:
+                handle.resume()
+            except psutil.Error:
+                pass
+        if self.stop_event.is_set():
+            raise Cancelled("Worker stopped")
+
+    @staticmethod
+    def _kill(proc: subprocess.Popen, handle) -> None:
+        try:
+            handle.resume()
+        except Exception:
+            pass
+        try:
+            proc.kill()
+            proc.wait(10)
+        except Exception:
+            pass
+
+    def _copy(self, tmp: Path, staged: str, jid: int, encoder: str) -> None:
+        """Copy the result into the original's folder on the NAS, reporting as it goes."""
+        total = os.path.getsize(tmp) or 1
+        done = 0
+        last = 0.0
+        name = os.path.basename(staged)
+        try:
+            with open(tmp, "rb") as fin, open(staged, "wb") as fout:
+                while True:
+                    chunk = fin.read(COPY_CHUNK)
+                    if not chunk:
+                        break
+                    fout.write(chunk)
+                    done += len(chunk)
+                    if time.time() - last >= REPORT_EVERY:
+                        last = time.time()
+                        pct = ENCODE_SHARE + (99.9 - ENCODE_SHARE) * done / total
+                        self._set("working", f"Copying to the NAS: {done * 100 / total:.0f}%", progress=pct)
+                        self._report(jid, pct, f"Copying to the NAS ({done * 100 / total:.0f}%)", encoder)
+                    if self.stop_event.is_set():
+                        raise Cancelled("Worker stopped")
+        except BaseException:
+            self._remove(staged)
+            raise
+        log.info("Copied %s (%.1f GB)", name, total / 1e9)
+
+
+# ---------------------------------------------------------------- command line / Docker
+
+def default_config_path() -> Path:
+    if os.name == "nt":
+        return Path(os.environ.get("APPDATA", Path.home())) / "Nativarr Worker" / "worker.json"
+    return config.CONFIG_DIR / "worker.json"
+
+
+def parse_maps(values: list[str]) -> list[Mapping]:
+    out = []
+    for v in values:
+        nas, sep, local = v.partition("=")
+        if sep and nas.strip() and local.strip():
+            out.append(Mapping(nas.strip(), local.strip()))
+    return out
+
+
+def main(argv: list[str] | None = None) -> None:
+    logging.basicConfig(level=os.environ.get("NATIVARR_LOG_LEVEL", "INFO"),
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    ap = argparse.ArgumentParser(description="Convert videos for a Nativarr server on another machine.")
+    ap.add_argument("--server", default=os.environ.get("NATIVARR_SERVER", ""), help="e.g. http://192.168.1.81:8484")
+    ap.add_argument("--token", default=os.environ.get("NATIVARR_WORKER_TOKEN", ""), help="from the Workers page")
+    ap.add_argument("--name", default=os.environ.get("NATIVARR_WORKER_NAME", ""))
+    ap.add_argument("--map", action="append", default=[],
+                    help="SERVER_PATH=LOCAL_PATH, e.g. /media=/mnt/plex (repeatable; NATIVARR_PATH_MAP, comma-separated)")
+    ap.add_argument("--encoder", default=os.environ.get("NATIVARR_ENCODER", ""))
+    ap.add_argument("--config", default=str(default_config_path()))
+    args = ap.parse_args(argv)
+
+    path = Path(args.config)
+    cfg = WorkerConfig.load(path)
+    cfg.server = args.server or cfg.server
+    cfg.token = args.token or cfg.token
+    cfg.name = args.name or cfg.name
+    cfg.encoder = args.encoder or cfg.encoder
+    maps = args.map + [m for m in os.environ.get("NATIVARR_PATH_MAP", "").split(",") if m.strip()]
+    if maps:
+        cfg.mappings = parse_maps(maps)
+    if not cfg.mappings:
+        cfg.mappings = [Mapping("/media", "/media")]  # Docker: mount the media share at the same path
+    if os.environ.get("NATIVARR_TEMP_DIR"):
+        cfg.temp_dir = os.environ["NATIVARR_TEMP_DIR"]
+    elif not cfg.temp_dir and os.name != "nt":
+        cfg.temp_dir = str(config.CACHE_DIR)
+    if not cfg.server or not cfg.token:
+        ap.error("--server and --token are required (or NATIVARR_SERVER and NATIVARR_WORKER_TOKEN)")
+    try:
+        cfg.save(path)  # keeps the worker id, so it shows up as the same worker after a restart
+    except OSError as e:
+        log.warning("Couldn't save %s: %s", path, e)
+    log.info("Nativarr worker %s: %s → %s", __version__, cfg.name, cfg.server)
+    w = Worker(cfg)
+    if os.environ.get("NATIVARR_MODE", "").lower() == "worker":
+        serve_health(w, int(os.environ.get("NATIVARR_PORT", "8484")))
+    w.run()
+
+
+def serve_health(w: Worker, port: int) -> None:
+    """Docker's health check calls /health; /status shows what the worker is doing."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path not in ("/health", "/status", "/"):
+                self.send_error(404)
+                return
+            body = json.dumps({"ok": True, "version": __version__, "name": w.cfg.name, **w.state}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    try:
+        server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    except OSError as e:
+        log.warning("Status page not started on port %s: %s", port, e)
+        return
+    threading.Thread(target=server.serve_forever, daemon=True, name="health").start()
+
+
+if __name__ == "__main__":
+    main()

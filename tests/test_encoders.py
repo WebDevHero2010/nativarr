@@ -21,7 +21,7 @@ def test_vaapi_uses_detected_device(monkeypatch):
 
 
 def test_copy_comes_before_encoder():
-    for enc in ("hevc_nvenc", "hevc_vaapi", "hevc_qsv", "libx265"):
+    for enc in ("hevc_nvenc", "hevc_amf", "hevc_vaapi", "hevc_qsv", "libx265"):
         for a in cmds(enc):
             assert a.index("copy") < a.index("-c:v"), enc
 
@@ -66,3 +66,20 @@ def test_hardware_encoders_aim_for_a_size():
     assert "-maxrate" in nv and nv[nv.index("-b:v") + 1] != "0"
     x = converter.build_commands("/m/in.mkv", "/c/out.mkv", "libx265", config.Settings(), lean_1080p())[0]
     assert "vbv-maxrate=" in x[x.index("-x265-params") + 1]
+
+
+BUDGET_INFO = {"duration": 100, "video": [{"codec": "h264", "bitrate": 8_000_000, "width": 1920, "height": 1080,
+                                           "fps": 24, "bit_depth": 10}], "audio": []}
+
+
+def test_amf_aims_for_size_then_fixed_quality():
+    a = converter.build_commands("/m/in.mkv", "/c/out.mkv", "hevc_amf", config.Settings(), BUDGET_INFO)
+    assert "vbr_peak" in a[0] and "-maxrate" in a[0] and "d3d11va" in a[0]
+    assert "cqp" in a[-2] or "cqp" in a[-1]
+    assert a[-1][a[-1].index("-pix_fmt") + 1] == "nv12"  # 8-bit fallback for older cards
+
+
+def test_windows_qsv_needs_no_vaapi(monkeypatch):
+    monkeypatch.setattr(converter, "WINDOWS", True)
+    for a in converter.build_commands("/m/in.mkv", "/c/out.mkv", "hevc_qsv", config.Settings(), BUDGET_INFO):
+        assert not any("vaapi" in x for x in a) and "hevc_qsv" in a

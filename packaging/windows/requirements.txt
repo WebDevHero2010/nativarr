@@ -1,0 +1,7 @@
+# Windows worker app: only what the worker needs, plus the tray and the packager.
+httpx>=0.27,<1
+pydantic>=2.6,<3
+pillow>=10,<13
+psutil>=5.9
+pystray>=0.19
+pyinstaller>=6.6

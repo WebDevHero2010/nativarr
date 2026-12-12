@@ -13,6 +13,7 @@ from datetime import datetime
 from typing import Any
 
 from . import config, db, plex, probe, scanner
+from .probe import NO_WINDOW
 
 log = logging.getLogger("nativarr.convert")
 
@@ -21,9 +22,10 @@ MP4_EXTS = {".mp4", ".m4v", ".mov"}
 KEEP_EXTS = MP4_EXTS | {".mkv"}
 PROGRESS_EVERY = 2.0  # seconds between progress updates in the database
 # Fastest first when "Automatic" is chosen.
-ENCODER_ORDER = ["hevc_nvenc", "hevc_vaapi", "hevc_qsv", "libx265"]
-ENCODER_NAMES = {"hevc_nvenc": "NVIDIA NVENC", "hevc_vaapi": "VAAPI", "hevc_qsv": "Intel Quick Sync (QSV)",
-                 "libx265": "Software (x265)"}
+ENCODER_ORDER = ["hevc_nvenc", "hevc_amf", "hevc_vaapi", "hevc_qsv", "libx265"]
+ENCODER_NAMES = {"hevc_nvenc": "NVIDIA NVENC", "hevc_amf": "AMD AMF", "hevc_vaapi": "VAAPI",
+                 "hevc_qsv": "Intel Quick Sync (QSV)", "libx265": "Software (x265)"}
+WINDOWS = os.name == "nt"  # the worker app; Windows has no VAAPI, and QSV/AMF set themselves up
 VENDORS = {"0x8086": "Intel", "0x1002": "AMD", "0x10de": "NVIDIA"}
 
 state: dict[str, Any] = {"status": "idle", "detail": "", "job_id": None, "paused": False, "encoder": None,
@@ -36,7 +38,7 @@ _cancel: set[int] = set()
 
 def _try(cmd: list[str]) -> bool:
     try:
-        return subprocess.run(cmd, capture_output=True, timeout=30).returncode == 0
+        return subprocess.run(cmd, capture_output=True, timeout=30, creationflags=NO_WINDOW).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 
@@ -66,6 +68,13 @@ def detect_encoders(s: config.Settings | None = None) -> list[str]:
     if _try([*base, *test_src, "-c:v", "hevc_nvenc", "-f", "null", "-"]):
         found.append("hevc_nvenc")
         hardware.append("NVIDIA GPU (NVENC)")
+
+    if WINDOWS and _try([*base, *test_src, "-c:v", "hevc_amf", "-f", "null", "-"]):
+        found.append("hevc_amf")
+        hardware.append("AMD GPU (AMF)")
+    if WINDOWS and _try([*base, *test_src, "-vf", "format=nv12", "-c:v", "hevc_qsv", "-f", "null", "-"]):
+        found.append("hevc_qsv")
+        hardware.append("Intel GPU (Quick Sync)")
 
     devices = render_devices()
     preferred = [d for d in devices if d["path"] == s.vaapi_device] + [d for d in devices if d["path"] != s.vaapi_device]
@@ -186,6 +195,27 @@ def build_commands(src: str, dst: str, encoder: str, s: config.Settings, info: d
                 attempts.append(head + ["-vaapi_device", dev, "-i", src, "-vf", "format=nv12,hwupload",
                                         *copy, *enc, *tail])
         return attempts
+    if encoder == "hevc_amf":
+        fmt = ["-pix_fmt", "p010le", "-profile:v", "main10"] if ten_bit else ["-pix_fmt", "nv12"]
+        modes = []
+        if budget:
+            modes.append(["-c:v", "hevc_amf", "-quality", "quality", "-rc", "vbr_peak",
+                          "-b:v", str(budget["target"]), *cap])
+        modes.append(["-c:v", "hevc_amf", "-quality", "quality", "-rc", "cqp", "-qp_i", q, "-qp_p", q])
+        attempts = []
+        for enc in modes:
+            attempts.append(head + ["-hwaccel", "d3d11va", "-i", src, *copy, *enc, *fmt, *tail])
+            attempts.append(head + ["-i", src, *copy, *enc, *fmt, *tail])
+        if ten_bit:  # older AMD cards only encode 8-bit HEVC
+            attempts.append(head + ["-i", src, *copy, *modes[-1], "-pix_fmt", "nv12", *tail])
+        return attempts
+    if encoder == "hevc_qsv" and WINDOWS:
+        fmt = "p010le" if ten_bit else "nv12"
+        modes = []
+        if budget:
+            modes.append(["-c:v", "hevc_qsv", "-b:v", str(budget["target"]), *cap, "-preset", "medium"])
+        modes.append(["-c:v", "hevc_qsv", "-global_quality", q, "-preset", "medium"])
+        return [head + ["-i", src, "-vf", f"format={fmt}", *copy, *enc, *tail] for enc in modes]
     if encoder == "hevc_qsv":
         dev = state.get("qsv_device") or s.vaapi_device
         fmt = "p010le" if ten_bit else "nv12"
@@ -235,10 +265,16 @@ def enqueue(file_ids: list[int], kind: str = "convert") -> int:
 
 
 def cancel(job_id: int) -> None:
-    j = db.one("SELECT status FROM jobs WHERE id=?", (job_id,))
+    j = db.one("SELECT status, worker, path FROM jobs WHERE id=?", (job_id,))
     if not j:
         return
-    if j["status"] == "queued":
+    if j["status"] == "running" and j["worker"]:
+        # On a remote worker: stop it here; the worker hears about it at its next progress report.
+        db.execute("UPDATE jobs SET status='cancelled', finished_at=?, progress=0, message=NULL, lease_until=NULL "
+                   "WHERE id=?", (db.now(), job_id))
+        from . import remote
+        remote._remove_staged(job_id, j["path"])
+    elif j["status"] == "queued":
         db.execute("UPDATE jobs SET status='cancelled', finished_at=? WHERE id=?", (db.now(), job_id))
     elif j["status"] == "running":
         _cancel.add(job_id)
@@ -451,26 +487,28 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
         _cleanup(tmp)
         return finish("failed", err or "ffmpeg failed")
 
-    problem = _verify(info, tmp)
+    finalize(job, src, info, tmp, s, repair, finish)
+
+
+def finalize(job: dict[str, Any], src: str, info: dict, produced: str, s: config.Settings, repair: bool,
+             finish, staged: bool = False) -> None:
+    """Check a finished encode and swap it in for the original. Used for local jobs and for results that a
+    remote worker has written next to the original (staged=True: already in the right folder)."""
+    jid = job["id"]
+    problem = _verify(info, produced)
     if problem:
-        _cleanup(tmp)
+        _cleanup(produced)
         return finish("failed", "Check failed: " + problem)
 
-    old_size, new_size = os.path.getsize(src), os.path.getsize(tmp)
+    old_size, new_size = os.path.getsize(src), os.path.getsize(produced)
     if not repair and new_size > old_size * (1 - s.min_savings_percent / 100):
-        _cleanup(tmp)
-        db.execute("UPDATE files SET no_convert=1, savings=0 WHERE id=?", (job["file_id"],))
-        scanner.reanalyze_all()
-        if new_size >= old_size:
-            note = "Came out larger than the original, so the original was kept"
-        else:
-            note = f"Only {100 - new_size * 100 / old_size:.0f}% smaller (needs {s.min_savings_percent}%), so the original was kept"
-        return finish("skipped", note, new_size)
+        _cleanup(produced)
+        return skip_too_big(job, old_size, new_size, s, finish)
 
     try:
-        final = replace_original(src, tmp, s)
+        final = replace_original(src, produced, s, staged=staged)
     except OSError as e:
-        _cleanup(tmp)
+        _cleanup(produced)
         return finish("failed", f"Couldn't replace the original: {e}")
 
     st = os.stat(final)
@@ -488,6 +526,17 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
         finish("done", f"Saved {_human(old_size - new_size)} ({100 - new_size * 100 / old_size:.0f}%)", new_size)
 
 
+def skip_too_big(job: dict[str, Any], old_size: int, new_size: int, s: config.Settings, finish) -> None:
+    """Keep the original, and stop suggesting this file for conversion."""
+    db.execute("UPDATE files SET no_convert=1, savings=0 WHERE id=?", (job["file_id"],))
+    scanner.reanalyze_all()
+    if new_size >= old_size:
+        note = "Came out larger than the original, so the original was kept"
+    else:
+        note = f"Only {100 - new_size * 100 / old_size:.0f}% smaller (needs {s.min_savings_percent}%), so the original was kept"
+    finish("skipped", note, new_size)
+
+
 def _eta(seconds: float) -> str:
     seconds = max(0, int(seconds))
     if seconds < 90:
@@ -500,12 +549,16 @@ def _human(n: float) -> str:
     return f"{n / 1e9:.2f} GB" if n >= 1e9 else f"{n / 1e6:.0f} MB" if n >= 1e6 else f"{n / 1e3:.0f} KB"
 
 
-def replace_original(src: str, tmp: str, s: config.Settings) -> str:
-    """Copy the new file next to the original, then swap it in atomically."""
+def replace_original(src: str, tmp: str, s: config.Settings, staged: bool = False) -> str:
+    """Copy the new file next to the original, then swap it in atomically. With staged=True the new file is
+    already in the original's folder (written there by a remote worker) and is renamed into place."""
     folder = os.path.dirname(src)
     final = os.path.splitext(src)[0] + os.path.splitext(tmp)[1]
-    staging = os.path.join(folder, f".nativarr-{os.path.basename(final)}.part")
-    shutil.copyfile(tmp, staging)
+    if staged:
+        staging = tmp
+    else:
+        staging = os.path.join(folder, f".nativarr-{os.path.basename(final)}.part")
+        shutil.copyfile(tmp, staging)
     st = os.stat(src)
     try:
         os.chmod(staging, st.st_mode & 0o777)
@@ -529,16 +582,28 @@ def _cleanup(path: str) -> None:
         pass
 
 
+def next_job(s: config.Settings) -> tuple[dict | None, str | None]:
+    """The next job for the NAS itself. Repairs come first. Conversions are left to remote workers while
+    one is online, unless the NAS is set to convert as well."""
+    from . import remote
+    remote.reap()
+    kinds = "" if remote.nas_should_convert(s) else " AND kind='repair'"
+    job = db.one(f"SELECT * FROM jobs WHERE status='queued' AND worker IS NULL{kinds} "
+                 "ORDER BY CASE kind WHEN 'repair' THEN 0 ELSE 1 END, id LIMIT 1")
+    if not job and kinds and db.one("SELECT id FROM jobs WHERE status='queued' LIMIT 1"):
+        return None, "Remote workers are handling conversions"
+    return job, None
+
+
 def worker_loop() -> None:
     detect_encoders()
     while True:
         s = config.load()
         state["encoder"] = choose_encoder(s)
-        job = db.one("SELECT * FROM jobs WHERE status='queued' "
-                     "ORDER BY CASE kind WHEN 'repair' THEN 0 ELSE 1 END, id LIMIT 1")
+        job, note = next_job(s)
         if not job:
-            state.update(status="idle", detail="", job_id=None)
-            _wake.wait(60)
+            state.update(status="idle", detail=note or "", job_id=None)
+            _wake.wait(30 if note else 60)
             _wake.clear()
             continue
         reason = _blocked(s, job)
@@ -546,6 +611,9 @@ def worker_loop() -> None:
             state.update(status="waiting", detail=reason, job_id=None)
             _wake.wait(60)
             _wake.clear()
+            continue
+        # Claim it, unless a remote worker took it a moment ago.
+        if not db.execute("UPDATE jobs SET status='running' WHERE id=? AND status='queued'", (job["id"],)):
             continue
         try:
             process(job, s)

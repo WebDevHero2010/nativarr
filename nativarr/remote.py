@@ -1,0 +1,352 @@
+"""Remote workers, NAS side: other computers (a gaming PC, a laptop with a good GPU) take conversion jobs
+from this queue, encode on their own hardware, and write the result next to the original. The NAS still
+checks every result, swaps it in, refreshes Plex and pauses work while someone is watching.
+
+A job is lent to a worker for LEASE_SECONDS at a time. The worker reports progress every few seconds,
+which renews the lease. If it goes quiet (laptop closed, Wi-Fi gone), the job goes back to the queue."""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import secrets
+import threading
+from typing import Any
+
+from . import __version__, config, converter, db, probe
+
+log = logging.getLogger("nativarr.remote")
+
+LEASE_SECONDS = 180       # a worker that hasn't reported for this long loses its job
+ONLINE_SECONDS = 90       # a worker counts as online if it checked in this recently
+STAGED_PREFIX = ".nativarr-job"
+_lock = threading.Lock()  # one claim at a time, so two workers never get the same job
+
+
+class WorkerError(Exception):
+    """Raised for requests the NAS refuses; the message is shown on the worker."""
+
+
+# ---------------------------------------------------------------- token
+
+def token() -> str:
+    """The shared secret workers use. Created on first use and kept in settings.json."""
+    s = config.load()
+    if not s.worker_token:
+        s = s.model_copy(update={"worker_token": secrets.token_urlsafe(24)})
+        config.save(s)
+    return s.worker_token
+
+
+def new_token() -> str:
+    s = config.load().model_copy(update={"worker_token": secrets.token_urlsafe(24)})
+    config.save(s)
+    return s.worker_token
+
+
+def token_ok(header: str) -> bool:
+    s = config.load()
+    if not s.worker_token or not header:
+        return False
+    given = header[7:] if header.lower().startswith("bearer ") else header
+    return secrets.compare_digest(given.strip(), s.worker_token)
+
+
+# ---------------------------------------------------------------- helpers
+
+def staged_name(job_id: int, src: str) -> str:
+    """Name of the file a worker writes into the original's folder. Hidden (starts with a dot), so Plex and
+    the scanner ignore it, and it keeps the final extension so the NAS can check it like any video."""
+    return f"{STAGED_PREFIX}{job_id}.part{converter.output_ext(src)}"
+
+
+def staged_path(job_id: int, src: str) -> str:
+    return os.path.join(os.path.dirname(src), staged_name(job_id, src))
+
+
+def _remove_staged(job_id: int, src: str) -> None:
+    try:
+        os.remove(staged_path(job_id, src))
+    except OSError:
+        pass
+
+
+def _worker(wid: str) -> dict[str, Any]:
+    w = db.one("SELECT * FROM workers WHERE id=?", (wid,))
+    if not w:
+        raise WorkerError("This worker isn't registered. Restart it to connect again.")
+    return w
+
+
+def _touch(wid: str, status: str | None = None, job_id: int | None = None) -> None:
+    db.execute("UPDATE workers SET last_seen=?, status=COALESCE(?, status), job_id=? WHERE id=?",
+               (db.now(), status, job_id, wid))
+
+
+def online(include_paused: bool = False) -> list[dict[str, Any]]:
+    sql = "SELECT * FROM workers WHERE last_seen > ?" + ("" if include_paused else " AND paused=0")
+    return db.rows(sql, (db.now() - ONLINE_SECONDS,))
+
+
+def nas_should_convert(s: config.Settings) -> bool:
+    """Whether the NAS's own queue takes conversion jobs (repairs always run on the NAS)."""
+    return s.nas_converts_with_workers or not online()
+
+
+def _in_library(path: str, s: config.Settings) -> bool:
+    real = os.path.realpath(path)
+    return any(real.startswith(os.path.realpath(lb.path).rstrip("/") + "/") for lb in s.libraries)
+
+
+# ---------------------------------------------------------------- worker API
+
+def hello(data: dict[str, Any], address: str = "") -> dict[str, Any]:
+    wid = str(data.get("id") or "").strip()[:64]
+    if not wid:
+        raise WorkerError("Missing worker id")
+    name = str(data.get("name") or "Worker").strip()[:60]
+    now = db.now()
+    fields = (name, str(data.get("platform") or "")[:60], str(data.get("version") or "")[:20],
+              json.dumps(data.get("hardware") or [])[:1000], json.dumps(data.get("encoders") or [])[:500],
+              address[:60], now)
+    if db.one("SELECT id FROM workers WHERE id=?", (wid,)):
+        db.execute("UPDATE workers SET name=?, platform=?, version=?, hardware=?, encoders=?, address=?, last_seen=?, "
+                   "status='Connected' WHERE id=?", (*fields, wid))
+    else:
+        db.execute("INSERT INTO workers (name, platform, version, hardware, encoders, address, last_seen, id, "
+                   "first_seen, status) VALUES (?,?,?,?,?,?,?,?,?, 'Connected')", (*fields, wid, now))
+    s = config.load()
+    log.info("Worker %s (%s) connected from %s", name, wid, address)
+    return {"worker_id": wid, "server_version": __version__,
+            "libraries": [lb.path for lb in s.libraries],
+            "media_root": media_root(s),
+            "lease_seconds": LEASE_SECONDS}
+
+
+def media_root(s: config.Settings) -> str:
+    """The folder all libraries share (e.g. /media), which the worker maps to a network share."""
+    paths = [lb.path.rstrip("/") for lb in s.libraries]
+    if not paths:
+        return ""
+    common = os.path.commonpath(paths) if len(paths) > 1 else os.path.dirname(paths[0])
+    return common or "/"
+
+
+def claim(wid: str) -> dict[str, Any]:
+    """Hand the next conversion job to a worker, or say why there's nothing to do right now."""
+    w = _worker(wid)
+    if w["paused"]:
+        _touch(wid, "Paused from the NAS")
+        return {"job": None, "reason": "Paused from the Nativarr Workers page"}
+    s = config.load()
+    with _lock:
+        reap()
+        candidates = db.rows("SELECT * FROM jobs WHERE status='queued' AND kind='convert' ORDER BY id LIMIT 20")
+        if not candidates:
+            _touch(wid, "Waiting for work")
+            return {"job": None, "reason": "Nothing in the queue"}
+        reason = converter._blocked(s, candidates[0])
+        if reason:
+            _touch(wid, reason)
+            return {"job": None, "reason": reason}
+        for job in candidates:
+            current = db.one("SELECT path FROM files WHERE id=?", (job["file_id"],))
+            src = current["path"] if current else job["path"]
+            if not os.path.exists(src) or not _in_library(src, s):
+                db.execute("UPDATE jobs SET status='failed', message=?, finished_at=? WHERE id=?",
+                           ("File no longer exists (renamed or deleted?)", db.now(), job["id"]))
+                continue
+            taken = db.execute("UPDATE jobs SET status='running', worker=?, lease_until=?, started_at=?, progress=0, "
+                               "message=?, path=? WHERE id=? AND status='queued'",
+                               (wid, db.now() + LEASE_SECONDS, db.now(), f"Sent to {w['name']}", src, job["id"]))
+            if not taken:
+                continue  # the NAS's own queue took it a moment ago
+            _remove_staged(job["id"], src)  # leftovers from an earlier attempt
+            _touch(wid, f"Converting {os.path.basename(src)}", job["id"])
+            log.info("Job %s (%s) sent to worker %s", job["id"], src, w["name"])
+            return {"job": {"id": job["id"], "path": src, "staged_name": staged_name(job["id"], src),
+                            "quality": s.quality, "min_savings_percent": s.min_savings_percent,
+                            "size": os.path.getsize(src)}}
+    _touch(wid, "Waiting for work")
+    return {"job": None, "reason": "Nothing in the queue"}
+
+
+def _own_job(wid: str, job_id: int) -> dict[str, Any] | None:
+    job = db.one("SELECT * FROM jobs WHERE id=?", (job_id,))
+    if not job or job["status"] != "running" or job["worker"] != wid:
+        return None
+    return job
+
+
+def progress(wid: str, job_id: int, pct: float | None, message: str | None, encoder: str | None = None) -> dict[str, Any]:
+    """Record progress and tell the worker whether to keep going, pause, or stop."""
+    w = _worker(wid)
+    job = _own_job(wid, job_id)
+    if not job:
+        _touch(wid, "Job taken back", None)
+        return {"action": "cancel", "reason": "The NAS took this job back (cancelled, or the worker was gone too long)"}
+    if job_id in converter._cancel:
+        converter._cancel.discard(job_id)
+        db.execute("UPDATE jobs SET status='cancelled', finished_at=?, progress=0, message=NULL WHERE id=?",
+                   (db.now(), job_id))
+        _remove_staged(job_id, job["path"])
+        _touch(wid, "Cancelled", None)
+        return {"action": "cancel", "reason": "Cancelled on the NAS"}
+
+    s = config.load()
+    reason = None
+    if w["paused"]:
+        reason = "Paused from the Workers page"
+    else:
+        blocked = converter._blocked(s)
+        if blocked and "schedule" not in blocked:  # like the NAS: a started job finishes even past the window
+            reason = blocked
+    if reason:
+        note = converter._pause_note(reason) if reason in ("Paused",) or "watching" in reason else reason
+        db.execute("UPDATE jobs SET lease_until=?, message=? WHERE id=?", (db.now() + LEASE_SECONDS, note, job_id))
+        _touch(wid, note, job_id)
+        return {"action": "pause", "reason": note}
+
+    updates = ["lease_until=?"]
+    params: list[Any] = [db.now() + LEASE_SECONDS]
+    if pct is not None:
+        updates.append("progress=?")
+        params.append(round(max(0.0, min(float(pct), 99.9)), 1))
+    updates.append("message=?")
+    params.append(f"{w['name']}: {message}" if message else f"On {w['name']}")
+    if encoder:
+        updates.append("encoder=?")
+        params.append(str(encoder)[:40])
+    db.execute(f"UPDATE jobs SET {', '.join(updates)} WHERE id=?", (*params, job_id))
+    _touch(wid, f"Converting {os.path.basename(job['path'])}", job_id)
+    return {"action": "continue"}
+
+
+def complete(wid: str, job_id: int, encoder: str | None = None) -> dict[str, Any]:
+    """The worker has written its result next to the original. Check it and swap it in."""
+    w = _worker(wid)
+    job = _own_job(wid, job_id)
+    if not job:
+        raise WorkerError("The NAS took this job back, so the result wasn't used")
+    src = job["path"]
+    produced = staged_path(job_id, src)
+    if not os.path.exists(produced):
+        db.execute("UPDATE jobs SET status='failed', message=?, finished_at=?, progress=0 WHERE id=?",
+                   (f"{w['name']} finished, but its file didn't reach the NAS", db.now(), job_id))
+        _touch(wid, "Waiting for work", None)
+        return {"status": "failed", "message": "The finished file wasn't found next to the original on the NAS"}
+    db.execute("UPDATE jobs SET message=?, progress=99.9, encoder=COALESCE(?, encoder), lease_until=? WHERE id=?",
+               ("Checking the result", encoder, db.now() + LEASE_SECONDS, job_id))
+    s = config.load()
+    result: dict[str, Any] = {}
+
+    def finish(status: str, message: str = "", new_size: int | None = None):
+        db.execute("UPDATE jobs SET status=?, message=?, new_size=?, finished_at=?, progress=?, lease_until=NULL "
+                   "WHERE id=?", (status, message, new_size, db.now(), 100 if status == "done" else 0, job_id))
+        result.update(status=status, message=message)
+
+    try:
+        info = probe.probe(src)
+        converter.finalize(dict(job), src, info, produced, s, False, finish, staged=True)
+    except probe.ProbeError as e:
+        _remove_staged(job_id, src)
+        finish("failed", f"Couldn't read the original anymore: {e}")
+    except Exception as e:  # never leave the job stuck as running
+        log.exception("Finishing job %s from %s failed", job_id, w["name"])
+        _remove_staged(job_id, src)
+        finish("failed", f"Unexpected error: {e}")
+    if result.get("status") == "done":
+        j = db.one("SELECT old_size, new_size FROM jobs WHERE id=?", (job_id,)) or {}
+        saved = max(0, (j.get("old_size") or 0) - (j.get("new_size") or 0))
+        db.execute("UPDATE workers SET done=done+1, saved=saved+? WHERE id=?", (saved, wid))
+    _touch(wid, "Waiting for work", None)
+    return result
+
+
+def too_big(wid: str, job_id: int, new_size: int) -> dict[str, Any]:
+    """The worker's result wasn't small enough, so it was never sent. Same outcome as on the NAS."""
+    _worker(wid)
+    job = _own_job(wid, job_id)
+    if not job:
+        raise WorkerError("The NAS took this job back")
+    result: dict[str, Any] = {}
+
+    def finish(status: str, message: str = "", size: int | None = None):
+        db.execute("UPDATE jobs SET status=?, message=?, new_size=?, finished_at=?, progress=0, lease_until=NULL "
+                   "WHERE id=?", (status, message, size, db.now(), job_id))
+        result.update(status=status, message=message)
+
+    converter.skip_too_big(dict(job), os.path.getsize(job["path"]), int(new_size), config.load(), finish)
+    _touch(wid, "Waiting for work", None)
+    return result
+
+
+def fail(wid: str, job_id: int, message: str) -> dict[str, Any]:
+    w = _worker(wid)
+    job = _own_job(wid, job_id)
+    if job:
+        _remove_staged(job_id, job["path"])
+        db.execute("UPDATE jobs SET status='failed', message=?, finished_at=?, progress=0, lease_until=NULL WHERE id=?",
+                   (f"On {w['name']}: {(message or 'ffmpeg failed')[:600]}", db.now(), job_id))
+    _touch(wid, "Waiting for work", None)
+    return {"ok": True}
+
+
+def release(wid: str, job_id: int) -> dict[str, Any]:
+    """The worker is shutting down (app closed, computer going to sleep): put its job straight back."""
+    w = _worker(wid)
+    job = _own_job(wid, job_id)
+    if job:
+        _remove_staged(job_id, job["path"])
+        db.execute("UPDATE jobs SET status='queued', worker=NULL, lease_until=NULL, progress=0, started_at=NULL, "
+                   "message=? WHERE id=?", (f"{w['name']} stopped, so this went back in the queue", job_id))
+        converter._wake.set()
+    db.execute("UPDATE workers SET job_id=NULL, status='Stopped', last_seen=? WHERE id=?",
+               (db.now() - ONLINE_SECONDS - 1, wid))  # show it as offline right away
+    return {"ok": True}
+
+
+def reap() -> int:
+    """Put jobs back in the queue when their worker stopped reporting."""
+    stale = db.rows("SELECT j.id, j.path, w.name FROM jobs j LEFT JOIN workers w ON w.id=j.worker "
+                    "WHERE j.status='running' AND j.worker IS NOT NULL AND j.lease_until < ?", (db.now(),))
+    for j in stale:
+        _remove_staged(j["id"], j["path"])
+        db.execute("UPDATE jobs SET status='queued', worker=NULL, lease_until=NULL, progress=0, started_at=NULL, "
+                   "message=? WHERE id=? AND status='running'",
+                   (f"{j['name'] or 'A worker'} stopped responding, so this went back in the queue", j["id"]))
+        db.execute("UPDATE workers SET job_id=NULL WHERE job_id=?", (j["id"],))
+        log.warning("Job %s: worker %s stopped responding; back in the queue", j["id"], j["name"])
+    if stale:
+        converter._wake.set()
+    return len(stale)
+
+
+# ---------------------------------------------------------------- Workers page
+
+def listing() -> list[dict[str, Any]]:
+    cutoff = db.now() - ONLINE_SECONDS
+    out = []
+    for w in db.rows("SELECT * FROM workers ORDER BY last_seen DESC"):
+        w["hardware"] = db.loads(w["hardware"]) or []
+        w["encoders"] = db.loads(w["encoders"]) or []
+        w["online"] = (w["last_seen"] or 0) > cutoff
+        w["job"] = db.one("SELECT id, path, progress, message, encoder FROM jobs WHERE id=? AND status='running'",
+                          (w["job_id"],)) if w["job_id"] else None
+        out.append(w)
+    return out
+
+
+def set_paused(wid: str, paused: bool) -> None:
+    db.execute("UPDATE workers SET paused=? WHERE id=?", (1 if paused else 0, wid))
+    converter._wake.set()
+
+
+def remove(wid: str) -> None:
+    """Forget a worker. A job it was running goes back to the queue."""
+    for j in db.rows("SELECT id, path FROM jobs WHERE status='running' AND worker=?", (wid,)):
+        _remove_staged(j["id"], j["path"])
+        db.execute("UPDATE jobs SET status='queued', worker=NULL, lease_until=NULL, progress=0, message=NULL "
+                   "WHERE id=?", (j["id"],))
+    db.execute("DELETE FROM workers WHERE id=?", (wid,))
+    converter._wake.set()

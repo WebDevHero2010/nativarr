@@ -7,6 +7,8 @@ import subprocess
 from typing import Any
 
 FFPROBE = os.environ.get("NATIVARR_FFPROBE", "ffprobe")
+# On Windows (the worker app), keep ffmpeg/ffprobe from flashing a console window for every call.
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 class ProbeError(Exception):
@@ -59,7 +61,8 @@ def explain(error: str | None) -> str:
 def run_ffprobe(path: str, timeout: int = 120) -> dict[str, Any]:
     cmd = [FFPROBE, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path]
     try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                             encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
     except subprocess.TimeoutExpired as e:
         raise ProbeError("ffprobe timed out") from e
     if out.returncode != 0:
