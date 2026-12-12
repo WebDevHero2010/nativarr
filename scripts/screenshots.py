@@ -242,18 +242,30 @@ def seed() -> dict:
                (str(tv_old), str(tv_new), now))
 
     # Convert queue
-    def job(title, status, old_gb, new_gb=None, kind="convert", progress=0.0, message=None, age=0):
+    # A remote worker (a laptop with an RTX card) doing the conversions; the NAS keeps the repairs.
+    wid = "demo-worker"
+    db.execute("INSERT INTO workers (id, name, platform, version, hardware, encoders, address, status, paused, "
+               "done, saved, first_seen, last_seen) VALUES (?,?,?,?,?,?,?,?,0,?,?,?,?)",
+               (wid, "Den Laptop", "Windows 11", "0.6.0", json.dumps(["NVIDIA GeForce RTX 4060 Laptop GPU (NVENC)"]),
+                json.dumps(["hevc_nvenc", "libx265"]), "192.168.1.40", "Converting", 14, int(31.6 * GB),
+                now - 86400 * 3, now + 3600))
+
+    def job(title, status, old_gb, new_gb=None, kind="convert", progress=0.0, message=None, age=0, worker=None,
+            encoder="hevc_nvenc"):
         f = db.one("SELECT id, path FROM files WHERE id=?", (ids[title],))
-        db.execute("INSERT INTO jobs (file_id, path, status, progress, encoder, old_size, new_size, message, "
-                   "created_at, started_at, finished_at, kind) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                   (f["id"], f["path"], status, progress, "hevc_vaapi", int(old_gb * GB),
-                    int(new_gb * GB) if new_gb else None, message, now - age, now - age,
-                    now - age if status not in ("queued", "running") else None, kind))
-    job("Harborlight 1", "done", 2.31, 0.94, message="Saved", age=7200)
-    job("Harborlight 2", "done", 2.27, 0.89, message="Saved", age=5400)
-    job("Neon Harbor", "done", 52.4, 52.39, kind="repair",
+        jid = db.execute("INSERT INTO jobs (file_id, path, status, progress, encoder, old_size, new_size, message, "
+                         "created_at, started_at, finished_at, kind, worker) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                         (f["id"], f["path"], status, progress, encoder, int(old_gb * GB),
+                          int(new_gb * GB) if new_gb else None, message, now - age, now - age,
+                          now - age if status not in ("queued", "running") else None, kind, worker))
+        return jid
+    job("Harborlight 1", "done", 2.31, 0.94, message="Saved", age=7200, worker=wid)
+    job("Harborlight 2", "done", 2.27, 0.89, message="Saved", age=5400, worker=wid)
+    job("Neon Harbor", "done", 52.4, 52.39, kind="repair", encoder="copy (repair)",
         message="Repaired: stream headers rebuilt, nothing re-encoded", age=3000)
-    job("The Glass Orchard", "running", 11.8, progress=42.0, message="2.4× real time · about 28 min left")
+    running = job("The Glass Orchard", "running", 11.8, progress=42.0, worker=wid,
+                  message="Den Laptop: NVIDIA NVENC · 6.8× · about 9 min left")
+    db.execute("UPDATE workers SET job_id=? WHERE id=?", (running, wid))
     job("Paper Moons", "queued", 9.6)
     job("Harborlight 3", "queued", 2.3)
 
@@ -303,7 +315,7 @@ async def capture(ids: dict) -> None:
     from playwright.async_api import async_playwright
 
     from nativarr import converter, playback
-    converter.state.update(status="running", detail="The Glass Orchard (2018).mkv", encoder="hevc_vaapi")
+    converter.state.update(status="idle", detail="Remote workers are handling conversions", encoder="hevc_vaapi")
     playback.state.update(last_poll=time.time() - 10, watching=1, error=None)
     OUT.mkdir(parents=True, exist_ok=True)
     base = f"http://127.0.0.1:{PORT}/"
@@ -338,7 +350,13 @@ async def capture(ids: dict) -> None:
         await page.wait_for_timeout(800)
         await shot("rename")
         await tab("convert")
+        await page.set_viewport_size({"width": 1280, "height": 900})
         await shot("convert")
+        await page.click("#add-worker-btn")
+        await page.wait_for_timeout(800)
+        await page.set_viewport_size({"width": 1280, "height": 1000})
+        await shot("workers")
+        await page.set_viewport_size({"width": 1280, "height": 800})
         await tab("playback")
         await shot("playback")
         await tab("settings")

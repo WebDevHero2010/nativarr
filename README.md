@@ -15,6 +15,7 @@ Nativarr is a free, open-source, self-hosted app (MIT license) that runs in Dock
 - **Finds and repairs files the Shield refuses to play.** A deep check reads the video's internal headers to catch problems the normal scan can't see. **Repair** rebuilds those headers in minutes without re-encoding, and **Make test clip** lets you try a fix on your TV first.
 - **Watches real playback.** Every 30 seconds it reads Plex's Now Playing list, flags any file Plex actually transcoded, and keeps a history of recent plays per player and user.
 - **Renames files the Plex way**, using Plex's own match (or the file name if Plex isn't connected). You approve every rename, subtitles move with the video, and every rename can be undone.
+- **Can hand conversions to a faster PC.** A remote worker (a Windows app, or Docker on Linux) converts on that computer's graphics card and sends the result back. The NAS still checks every file before it replaces anything.
 - **Helps you deal with unreadable files** (usually interrupted downloads): it explains the problem in plain language and lets you ignore or delete them.
 
 Developed and tested on a Synology DS918+ with an NVIDIA Shield TV Pro (2019).
@@ -28,7 +29,7 @@ The screenshots use a demo library of invented titles with generated artwork.
 | | |
 |---|---|
 | **Library:** every file with its codecs, size, possible savings and status<br><img src="docs/screenshots/library.png" alt="Library page listing files with posters, codecs, sizes and direct play status"> | **File details:** media info, findings and the deep check<br><img src="docs/screenshots/details.png" alt="File details with a Blu-ray style 4K warning, deep check results and Repair and Make test clip buttons"> |
-| **Convert:** the queue, with before and after sizes<br><img src="docs/screenshots/convert.png" alt="Convert page showing a running conversion at 42 percent, queued files and finished files with before and after sizes"> | **Playback:** how Plex really streamed each recent play<br><img src="docs/screenshots/playback.png" alt="Playback page listing recent plays with player, user and whether video and audio were direct played or transcoded"> |
+| **Convert:** the queue, with before and after sizes<br><img src="docs/screenshots/convert.png" alt="Convert page showing a remote worker converting a movie at 42 percent, queued files and finished files with before and after sizes"> | **Playback:** how Plex really streamed each recent play<br><img src="docs/screenshots/playback.png" alt="Playback page listing recent plays with player, user and whether video and audio were direct played or transcoded"> |
 | **Rename:** Plex-style names, approved one by one<br><img src="docs/screenshots/rename.png" alt="Rename page with current and suggested names"> | **Settings:** libraries, Plex, converting and scanning<br><img src="docs/screenshots/settings.png" alt="Settings page with libraries, device, Plex connection and path mappings"> |
 
 ## What it checks (NVIDIA Shield profile)
@@ -151,6 +152,57 @@ On Unraid, install the **Nvidia Driver** plugin, add `--runtime=nvidia` to Extra
 
 **More than one GPU:** Nativarr tries every `/dev/dri/renderD*` device and uses the first one that works. To prefer a specific card, set `vaapi_device` in `/config/settings.json` (for example `/dev/dri/renderD129`). To choose between NVENC and VAAPI, use **Settings → Converting → Encoder**.
 
+## Remote workers
+
+A NAS like the DS918+ converts slowly. A remote worker lets a PC with a good graphics card do the converting instead. The worker reads each file over the network share, converts it on its own GPU, and writes the result next to the original. **The NAS still checks every result** (HEVC video, same length, same audio and subtitle tracks, smaller than the original). Only then does it swap the file in and refresh Plex. While someone is watching Plex, workers pause just as the NAS does.
+
+<img src="docs/screenshots/workers.png" width="900" alt="Convert page with a Remote workers card: a laptop with an RTX 4060 converting a movie at 42 percent, plus the address and token used to connect a new worker">
+
+How it behaves:
+
+- Workers take **conversions** only. Repairs are quick copies, so the NAS does them itself.
+- While a worker is online, the NAS leaves conversions to it. To have both convert at once, tick **Keep converting here too** on the Convert page.
+- Each job is lent to a worker for 3 minutes at a time and renewed while the worker reports progress. If the worker disappears (laptop closed, Wi-Fi dropped), the job goes back in the queue. Closing the worker app hands its job back right away.
+- Pause or remove a worker from the Convert page. **Pause** and **Cancel** on the NAS reach the worker within a few seconds.
+- The worker never picks files: the NAS hands out jobs only from your libraries, and decides where the result goes.
+
+### Windows app
+
+Works with NVIDIA (NVENC), AMD (AMF) and Intel (Quick Sync) graphics, and falls back to software x265 without one. ffmpeg is included.
+
+1. On the PC, install the latest graphics driver, and check that the media share opens in File Explorer without asking for a password (for example `\\192.168.1.81\Plex`). Tick **Remember my credentials** if Windows asks.
+2. Download **Nativarr-Worker-Windows-x64.zip** from the [latest release](https://github.com/WebDevHero2010/nativarr/releases/latest), unzip it somewhere permanent (for example `Documents\Nativarr Worker`), and run `Nativarr Worker.exe`. If Windows shows **Windows protected your PC**, click **More info** → **Run anyway**. The app isn't code-signed, which is why that warning appears.
+3. In Nativarr, open **Convert → Remote workers → Add a worker**. Copy the **address** and the **token** into the worker's settings window.
+4. Set **Same folder on this PC** to the share that holds your libraries (for example `\\192.168.1.81\Plex` when the NAS's `/volume1/Plex` is mounted as `/media`). Click **Test connection**. It should say it found all your libraries. Then click **Save**.
+
+The worker lives in the taskbar's notification area (click the **^** arrow). Its icon is green when ready or converting, amber when paused, and red when something needs attention. Right-click it for **Pause converting**, **Settings** and the log. It keeps the PC awake only while converting, can pause on battery, and runs at low priority so the PC stays usable. Settings and the log are in `%APPDATA%\Nativarr Worker`. The temporary folder needs free space about the size of the movie being converted.
+
+### Docker worker (Linux)
+
+Run the same image on the other machine with `NATIVARR_MODE=worker`. Mount the media share at the same path the NAS uses (`/media`), or map it with `NATIVARR_PATH_MAP`:
+
+```yaml
+services:
+  nativarr-worker:
+    image: ghcr.io/webdevhero2010/nativarr:latest
+    container_name: nativarr-worker
+    restart: unless-stopped
+    environment:
+      - NATIVARR_MODE=worker
+      - NATIVARR_SERVER=http://192.168.1.81:8484
+      - NATIVARR_WORKER_TOKEN=paste-the-token-here
+      - NATIVARR_WORKER_NAME=Basement PC
+      # - NATIVARR_PATH_MAP=/media=/mnt/plex   # NAS path=path in this container, if they differ
+    volumes:
+      - ./worker-config:/config
+      - ./worker-cache:/cache                  # temporary files; needs free space
+      - /mnt/plex:/media                       # the NAS media share, mounted on this machine
+    devices:
+      - /dev/dri:/dev/dri                      # Intel/AMD GPU; for NVIDIA use the deploy block above
+```
+
+`http://<worker-ip>:8484/status` shows what the worker is doing.
+
 ## Other systems
 
 Any Docker host works the same way: Linux, Windows (Docker Desktop), macOS (Docker Desktop, software encoding only), Unraid, TrueNAS or QNAP. Use the `docker-compose.yml` in this repository and change the volume paths.
@@ -181,6 +233,7 @@ Everything else is set on the Settings page and saved to `/config/settings.json`
 Nativarr has no accounts, analytics or telemetry. It only connects to:
 
 - **Your Plex server**, if you connect it, using the token you enter. The token is stored in `/config/settings.json` and never shown again in the web page.
+- **Your remote workers**, if you add any. They sign in with the worker token from the Convert page; anyone with that token can send files for Nativarr to check and swap in, so keep it private and click **New token** if it leaks.
 - **GitHub**, every 6 hours, to read the latest version number from this repository. Nothing about you or your library is sent. Turn it off with **Settings → Check GitHub for new versions**.
 
 ## Upgrading from Directarr
@@ -193,7 +246,6 @@ This project was called **Directarr** before version 0.3.0. To upgrade, change t
 - Quick fixes without a full re-encode: add an AC3 track next to DTS/TrueHD, convert ASS/PGS subtitles to SRT, remux AVI to MKV
 - Remove unwanted audio and subtitle languages
 - Duplicate finder
-- Remote worker, so a faster PC can do the encoding over the network
 - Notifications (Discord, Apprise)
 
 ## Contributing
