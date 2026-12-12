@@ -122,7 +122,7 @@ def output_ext(src: str) -> str:
 MIN_TARGET_BPP = 0.03  # never aim below this many bits per pixel per frame (keeps lean sources watchable)
 
 
-def size_budget(info: dict) -> dict | None:
+def size_budget(info: dict, fix: bool = False) -> dict | None:
     """Bitrates (bits/s) that keep the converted video smaller than the original.
 
     target: what the estimate promised (source video bitrate minus the expected HEVC savings)
@@ -135,7 +135,8 @@ def size_budget(info: dict) -> dict | None:
     src = v.get("bitrate") or (total - audio if total > audio else total * 0.85)
     if not src or src < 100_000:
         return None
-    target = src * (1 - HEVC_SAVINGS.get(v.get("codec"), 0.4))
+    # A playback fix (e.g. HEVC or AV1 that's already efficient) only needs to stay about the same size.
+    target = src * (1 - HEVC_SAVINGS.get(v.get("codec"), 0.1 if fix else 0.4))
     pixels = (v.get("width") or 0) * (v.get("height") or 0) * (v.get("fps") or 24)
     if pixels:
         target = max(target, pixels * MIN_TARGET_BPP)
@@ -143,8 +144,21 @@ def size_budget(info: dict) -> dict | None:
     return {"target": int(target), "maxrate": int(maxrate), "bufsize": int(maxrate * 2)}
 
 
-def build_commands(src: str, dst: str, encoder: str, s: config.Settings, info: dict) -> list[list[str]]:
-    """Return one or more ffmpeg commands to try in order (hardware decode first, then fallbacks)."""
+def build_commands(src: str, dst: str, encoder: str, s: config.Settings, info: dict,
+                   fix: bool = False) -> list[list[str]]:
+    """Return one or more ffmpeg commands to try in order (hardware decode first, then fallbacks).
+    fix=True: a playback fix, so the result must be plain 4:2:0 video and needn't be much smaller."""
+    attempts = _build_commands(src, dst, encoder, s, info, fix)
+    if fix:
+        # Frames decoded straight onto the GPU keep the source's color format (4:4:4, 12-bit), which is the
+        # problem being fixed, so convert in software first.
+        plain = [a for a in attempts if "-hwaccel_output_format" not in a and "d3d11va" not in a]
+        attempts = plain or attempts
+    return attempts
+
+
+def _build_commands(src: str, dst: str, encoder: str, s: config.Settings, info: dict,
+                    fix: bool) -> list[list[str]]:
     is_mp4 = os.path.splitext(dst)[1].lower() in MP4_EXTS
     v = (info.get("video") or [{}])[0]
     ten_bit = (v.get("bit_depth") or 8) > 8
@@ -161,7 +175,7 @@ def build_commands(src: str, dst: str, encoder: str, s: config.Settings, info: d
     tail += ["-progress", "pipe:1", "-nostats", dst]
     head = [FFMPEG, "-hide_banner", "-nostdin", "-y", "-v", "error"]
     q = str(s.quality)
-    budget = size_budget(info)
+    budget = size_budget(info, fix)
     cap = (["-maxrate", str(budget["maxrate"]), "-bufsize", str(budget["bufsize"])] if budget else [])
 
     if encoder == "hevc_nvenc":
@@ -230,31 +244,47 @@ def build_commands(src: str, dst: str, encoder: str, s: config.Settings, info: d
     x265 = "log-level=error"
     if budget:  # constant quality, but never above the ceiling
         x265 += f":vbv-maxrate={budget['maxrate'] // 1000}:vbv-bufsize={budget['bufsize'] // 1000}"
-    enc = ["-c:v", "libx265", "-crf", crf, "-preset", "medium", "-x265-params", x265]
+    if fix and budget:  # a playback fix aims for about the original's size rather than a quality level
+        enc = ["-c:v", "libx265", "-b:v", str(budget["target"]), "-preset", "medium", "-x265-params", x265]
+    else:
+        enc = ["-c:v", "libx265", "-crf", crf, "-preset", "medium", "-x265-params", x265]
     if ten_bit:
         enc += ["-pix_fmt", "yuv420p10le"]
+    elif fix:
+        enc += ["-pix_fmt", "yuv420p"]
     return [head + ["-i", src, *copy, *enc, *tail]]
 
 
 # ---------------------------------------------------------------- queue
 
-def repair_commands(src: str, dst: str, info: dict) -> list[list[str]]:
+def repair_commands(src: str, dst: str, info: dict, level: float | None = None) -> list[list[str]]:
     """Copy everything as is, but rebuild the HEVC stream headers and drop access unit delimiters.
+    With a level, also write that level into the headers (for files labeled higher than they need).
     No re-encoding, so it's fast and lossless."""
     is_mp4 = os.path.splitext(dst)[1].lower() in MP4_EXTS
     maps = ["-map", "0:v:0", "-map", "0:a?", "-map", "0:s?"] + ([] if is_mp4 else ["-map", "0:t?"])
+    bsf = "hevc_metadata=aud=remove" + (f":level={level:g}" if level else "")
     cmd = [FFMPEG, "-hide_banner", "-nostdin", "-y", "-v", "error", "-i", src, *maps, "-c", "copy",
-           "-bsf:v:0", "hevc_metadata=aud=remove", "-map_metadata", "0", "-map_chapters", "0"]
+           "-bsf:v:0", bsf, "-map_metadata", "0", "-map_chapters", "0"]
     cmd += ["-tag:v", "hvc1", "-movflags", "+faststart"] if is_mp4 else ["-max_muxing_queue_size", "4096"]
     return [cmd + ["-progress", "pipe:1", "-nostats", dst]]
 
 
 def enqueue(file_ids: list[int], kind: str = "convert") -> int:
+    """kind: convert (shrink to HEVC), repair (rebuild headers), or fix (whatever makes the file direct play:
+    a lossless level fix, a convert, or a re-encode that needn't be smaller)."""
     added = 0
+    wanted = kind
     for fid in file_ids:
-        f = db.one("SELECT id, path, size FROM files WHERE id=?", (fid,))
+        f = db.one("SELECT id, path, size, savings, analysis FROM files WHERE id=?", (fid,))
         if not f:
             continue
+        kind = wanted
+        if wanted == "fix":
+            plan = (db.loads(f["analysis"]) or {}).get("fix") or {}
+            kind = {"relabel": "repair", "reencode": "fix"}.get(plan.get("action"), "convert" if f["savings"] else "")
+            if not kind:
+                continue
         if db.one("SELECT id FROM jobs WHERE file_id=? AND status IN ('queued','running')", (fid,)):
             continue
         db.execute("INSERT INTO jobs (file_id, path, status, old_size, created_at, kind) VALUES (?,?, 'queued', ?, ?, ?)",
@@ -461,8 +491,10 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
         return finish("failed", str(e))
 
     repair = job.get("kind") == "repair"
+    fix = job.get("kind") == "fix"
     if repair and (info.get("video") or [{}])[0].get("codec") != "hevc":
         return finish("failed", "Repair only works on HEVC video")
+    level = relabel_for(info, s) if repair else None
     encoder = "copy (repair)" if repair else choose_encoder(s)
     db.execute("UPDATE jobs SET encoder=? WHERE id=?", (encoder, jid))
     config.CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -470,7 +502,7 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
     tmp = str(config.CACHE_DIR / f"job-{jid}{ext}")
     err = "ffmpeg failed"
     ok = False
-    commands = repair_commands(src, tmp, info) if repair else build_commands(src, tmp, encoder, s, info)
+    commands = repair_commands(src, tmp, info, level) if repair else build_commands(src, tmp, encoder, s, info, fix)
     for cmd in commands:
         log.info("Encoding %s with %s", src, encoder)
         fps = float((info.get("video") or [{}])[0].get("fps") or 0)
@@ -487,7 +519,7 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
         _cleanup(tmp)
         return finish("failed", err or "ffmpeg failed")
 
-    finalize(job, src, info, tmp, s, repair, finish)
+    finalize({**job, "relabel": level}, src, info, tmp, s, repair, finish)
 
 
 def finalize(job: dict[str, Any], src: str, info: dict, produced: str, s: config.Settings, repair: bool,
@@ -501,7 +533,12 @@ def finalize(job: dict[str, Any], src: str, info: dict, produced: str, s: config
         return finish("failed", "Check failed: " + problem)
 
     old_size, new_size = os.path.getsize(src), os.path.getsize(produced)
-    if not repair and new_size > old_size * (1 - s.min_savings_percent / 100):
+    fix = job.get("kind") == "fix"
+    if fix and new_size > old_size * FIX_MAX_GROWTH:
+        _cleanup(produced)
+        return finish("skipped", f"Came out {new_size * 100 / old_size - 100:.0f}% larger than the original, "
+                                 "so the original was kept", new_size)
+    if not repair and not fix and new_size > old_size * (1 - s.min_savings_percent / 100):
         _cleanup(produced)
         return skip_too_big(job, old_size, new_size, s, finish)
 
@@ -520,10 +557,25 @@ def finalize(job: dict[str, Any], src: str, info: dict, produced: str, s: config
         plex.refresh(lib.plex_section, os.path.dirname(final))
     if final != src:
         db.execute("UPDATE jobs SET path=? WHERE id=?", (final, jid))
-    if repair:
+    if repair and job.get("relabel"):
+        finish("done", f"Level fixed to {job['relabel']:g}: headers rewritten, nothing re-encoded", new_size)
+    elif repair:
         finish("done", "Repaired: stream headers rebuilt, nothing re-encoded", new_size)
+    elif fix:
+        change = (f"saved {_human(old_size - new_size)}" if new_size <= old_size
+                  else f"{_human(new_size - old_size)} larger")
+        finish("done", f"Re-encoded for direct play ({change})", new_size)
     else:
         finish("done", f"Saved {_human(old_size - new_size)} ({100 - new_size * 100 / old_size:.0f}%)", new_size)
+
+
+FIX_MAX_GROWTH = 1.15  # a playback fix may come out a little bigger; direct play matters more
+
+
+def relabel_for(info: dict, s: config.Settings) -> float | None:
+    """Level to write during a repair, when the file is labeled above what the device supports."""
+    from . import analyze, profiles
+    return analyze.relabel_level(info, profiles.get(s.device_profile))
 
 
 def skip_too_big(job: dict[str, Any], old_size: int, new_size: int, s: config.Settings, finish) -> None:

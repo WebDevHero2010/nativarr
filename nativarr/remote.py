@@ -141,7 +141,7 @@ def claim(wid: str) -> dict[str, Any]:
     s = config.load()
     with _lock:
         reap()
-        candidates = db.rows("SELECT * FROM jobs WHERE status='queued' AND kind='convert' ORDER BY id LIMIT 20")
+        candidates = db.rows("SELECT * FROM jobs WHERE status='queued' AND kind IN ('convert','fix') ORDER BY id LIMIT 20")
         if not candidates:
             _touch(wid, "Waiting for work")
             return {"job": None, "reason": "Nothing in the queue"}
@@ -165,6 +165,7 @@ def claim(wid: str) -> dict[str, Any]:
             _touch(wid, f"Converting {os.path.basename(src)}", job["id"])
             log.info("Job %s (%s) sent to worker %s", job["id"], src, w["name"])
             return {"job": {"id": job["id"], "path": src, "staged_name": staged_name(job["id"], src),
+                            "kind": job["kind"] or "convert", "max_growth": converter.FIX_MAX_GROWTH,
                             "quality": s.quality, "min_savings_percent": s.min_savings_percent,
                             "size": os.path.getsize(src)}}
     _touch(wid, "Waiting for work")
@@ -276,7 +277,12 @@ def too_big(wid: str, job_id: int, new_size: int) -> dict[str, Any]:
                    "WHERE id=?", (status, message, size, db.now(), job_id))
         result.update(status=status, message=message)
 
-    converter.skip_too_big(dict(job), os.path.getsize(job["path"]), int(new_size), config.load(), finish)
+    old_size = os.path.getsize(job["path"])
+    if job["kind"] == "fix":
+        finish("skipped", f"Came out {int(new_size) * 100 / old_size - 100:.0f}% larger than the original, "
+                          "so the original was kept", int(new_size))
+    else:
+        converter.skip_too_big(dict(job), old_size, int(new_size), config.load(), finish)
     _touch(wid, "Waiting for work", None)
     return result
 

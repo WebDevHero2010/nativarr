@@ -257,3 +257,18 @@ def test_quitting_worker_hands_its_job_back(setup):
     j = db.one("SELECT * FROM jobs")
     assert j["status"] == "queued" and j["worker"] is None and "stopped" in j["message"], j
     assert not db.one("SELECT * FROM workers WHERE last_seen > ?", (db.now() - 60,))  # shown offline
+
+
+def test_worker_takes_playback_fix_jobs(setup):
+    from nativarr import db
+    w = setup["worker"]
+    f = db.one("SELECT id FROM files")
+    db.execute("INSERT INTO jobs (file_id, path, status, old_size, created_at, kind) "
+               "SELECT id, path, 'queued', size, 0, 'fix' FROM files WHERE id=?", (f["id"],))
+    job = _claim(w)
+    assert job["kind"] == "fix"
+    w.run_job(job)
+    j = db.one("SELECT * FROM jobs")
+    assert j["status"] in ("done", "skipped") and j["kind"] == "fix", j
+    if j["status"] == "done":
+        assert "direct play" in j["message"]

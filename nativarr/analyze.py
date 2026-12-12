@@ -19,6 +19,16 @@ HEVC_SAVINGS = {"h264": 0.45, "mpeg4": 0.6, "mpeg2video": 0.65, "vc1": 0.55, "ms
 # encoders) can't shrink it much without visible loss. 0.07 is about 2.6 Mbps for 1080p at 24 fps.
 MIN_BPP = 0.07
 
+# HEVC levels (main tier): max picture size (luma samples), max samples per second, max bitrate (kbps).
+HEVC_LEVELS = {3.1: (983_040, 33_177_600, 10_000), 4.0: (2_228_224, 66_846_720, 12_000),
+               4.1: (2_228_224, 133_693_440, 20_000), 5.0: (8_912_896, 267_386_880, 25_000),
+               5.1: (8_912_896, 534_773_760, 40_000), 5.2: (8_912_896, 1_069_547_520, 60_000),
+               6.0: (35_651_584, 1_069_547_520, 60_000), 6.1: (35_651_584, 2_139_095_040, 120_000),
+               6.2: (35_651_584, 4_278_190_080, 240_000)}
+# Video problems a re-encode to HEVC fixes (resolution needs scaling, which Nativarr doesn't do).
+REENCODE_FIXES = ("AV1 video", "video isn't supported", "Hi10P", "-bit HEVC isn't supported", "level",
+                  "color isn't supported")
+
 CONTAINER_NAMES = {"matroska,webm": "matroska", "mov,mp4,m4a,3gp,3g2,mj2": "mp4"}
 
 
@@ -155,13 +165,62 @@ def analyze(info: dict[str, Any], profile: dict[str, Any], settings: Any = None)
                              f"Plex transcoded the audio on {pb.get('player') or 'a player'} ({pb.get('when', '')})",
                              "Usually the audio track or the player's audio output settings"))
 
+    fix = fix_plan(info, profile, issues, savings)
+    if fix and fix["action"] == "relabel":
+        for i in issues:
+            if i["category"] == "video" and "level" in i["message"]:
+                i["fix"] = (f"The video fits level {fix['level']:g}, so the label is likely wrong: "
+                            "Fix level rewrites it in seconds, without re-encoding")
     issues.sort(key=lambda i: SEVERITY_RANK[i["severity"]])
     status = "ok"
     if any(i["severity"] == TRANSCODE for i in issues):
         status = TRANSCODE
     elif any(i["severity"] == WARNING for i in issues):
         status = WARNING
-    return {"status": status, "issues": issues, "savings": savings}
+    return {"status": status, "issues": issues, "savings": savings, "fix": fix}
+
+
+def relabel_level(info: dict[str, Any], profile: dict[str, Any]) -> float | None:
+    """The level to write into an HEVC file that claims a higher level than the device supports, if the video
+    provably fits it. Many encoders stamp 1080p files with level 6.x; the label alone makes players refuse.
+
+    Safe only when the picture is at most a quarter of the level's maximum (then any reference-frame count an
+    HEVC stream can have still fits the decoder), and the frame rate and average bitrate are well inside it."""
+    v = (info.get("video") or [{}])[0]
+    target = profile.get("video", {}).get("hevc_max_level")
+    level = v.get("level")
+    if v.get("codec") != "hevc" or not level or not target or level <= target + 0.01:
+        return None
+    limits = HEVC_LEVELS.get(round(float(target), 1))
+    if not limits or (v.get("bit_depth") or 8) > 10:
+        return None
+    max_ps, max_sr, max_kbps = limits
+    pic = (v.get("width") or 0) * (v.get("height") or 0)
+    rate = pic * (v.get("fps") or 0)
+    duration = info.get("duration") or 0
+    bps = v.get("bitrate") or info.get("bitrate") or ((info.get("size") or 0) * 8 / duration if duration else 0)
+    if not pic or not rate or not bps:
+        return None
+    if pic * 4 <= max_ps and rate <= max_sr and bps <= max_kbps * 1000 / 2:
+        return float(target)
+    return None
+
+
+def fix_plan(info: dict[str, Any], profile: dict[str, Any], issues: list[dict[str, str]],
+             savings: dict[str, Any]) -> dict[str, Any] | None:
+    """How to make a file direct play when converting for space doesn't apply (for example it's already HEVC).
+    relabel: correct the level in the headers (lossless, seconds). reencode: convert to HEVC even if the
+    result isn't smaller."""
+    video = [i for i in issues if i["severity"] == TRANSCODE and i["category"] == "video"]
+    if not video or not all(any(k in i["message"] for k in REENCODE_FIXES) for i in video):
+        return None
+    if all("level" in i["message"] for i in video):
+        level = relabel_level(info, profile)
+        if level:
+            return {"action": "relabel", "level": level, "label": f"Fix level ({level:g}, lossless)"}
+    if savings.get("candidate"):
+        return None  # Convert to HEVC already fixes it
+    return {"action": "reencode", "label": "Re-encode for direct play"}
 
 
 def estimate_savings(info: dict[str, Any], settings: Any = None) -> dict[str, Any]:

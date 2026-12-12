@@ -153,6 +153,7 @@ def files(status: str = "", q: str = "", issue: str = "", candidates: bool = Fal
                      + (f" {HDR_NAMES.get(v['hdr'], v['hdr'])}" if v.get("hdr") else ""),
             "audio": ", ".join(sorted({probe.codec_name(a.get("codec")) for a in p.get("audio") or []})),
             "issues": a["issues"],
+            "fix": (a.get("fix") or {}).get("action"),
         })
     return {"total": total, "items": items}
 
@@ -467,7 +468,7 @@ def add_jobs(data: dict = Body(...)):
     ids = [int(i) for i in data.get("file_ids", [])]
     if data.get("all_candidates"):
         ids = [r["id"] for r in db.rows("SELECT id FROM files WHERE savings > 0 AND ignored=0 ORDER BY savings DESC")]
-    kind = "repair" if data.get("kind") == "repair" else "convert"
+    kind = data.get("kind") if data.get("kind") in ("repair", "fix") else "convert"
     return {"added": converter.enqueue(ids, kind)}
 
 

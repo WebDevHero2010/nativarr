@@ -12,6 +12,7 @@ Nativarr is a free, open-source, self-hosted app (MIT license) that runs in Dock
 
 - **Checks every movie and episode against your playback device** (NVIDIA Shield TV built in) and tells you which files will make Plex transcode, and why.
 - **Shrinks files to HEVC** in a background queue, using your GPU when there is one (Intel Quick Sync, AMD or NVIDIA), and only keeps the result if it's verified and actually smaller.
+- **Fixes files that would transcode even though they don't need shrinking.** For HEVC files labeled with a higher level than the Shield supports (common with some encoders), **Fix playback** rewrites the label in seconds without re-encoding, when the video provably fits. Files with a real problem (AV1, 4:4:4 color, 12-bit) are re-encoded to plain HEVC, kept as long as they're at most 15% bigger.
 - **Finds and repairs files the Shield refuses to play.** A deep check reads the video's internal headers to catch problems the normal scan can't see. **Repair** rebuilds those headers in minutes without re-encoding, and **Make test clip** lets you try a fix on your TV first.
 - **Watches real playback.** Every 30 seconds it reads Plex's Now Playing list, flags any file Plex actually transcoded, and keeps a history of recent plays per player and user.
 - **Renames files the Plex way**, using Plex's own match (or the file name if Plex isn't connected). You approve every rename, subtitles move with the video, and every rename can be undone.

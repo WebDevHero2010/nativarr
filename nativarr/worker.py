@@ -283,7 +283,8 @@ class Worker:
         try:
             err = "ffmpeg failed"
             ok = False
-            for cmd in converter.build_commands(src, str(tmp), encoder, settings, info):
+            fix = job.get("kind") == "fix"
+            for cmd in converter.build_commands(src, str(tmp), encoder, settings, info, fix):
                 code, err = self._encode(cmd, jid, info, encoder)
                 if code == 0:
                     ok = True
@@ -293,7 +294,8 @@ class Worker:
                 return self._fail(jid, err or "ffmpeg failed")
 
             old, new = os.path.getsize(src), os.path.getsize(tmp)
-            limit = old * (1 - float(job.get("min_savings_percent", 20)) / 100)
+            limit = (old * float(job.get("max_growth", 1.15)) if fix
+                     else old * (1 - float(job.get("min_savings_percent", 20)) / 100))
             if new > limit:
                 result = self._retry(lambda: self.server.call("too-big", job_id=jid, new_size=new))
                 self._set("idle", f"{name}: {result.get('message', 'kept the original')}", progress=None)

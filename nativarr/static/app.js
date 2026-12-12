@@ -274,7 +274,7 @@ async function loadFiles() {
   $("#file-table tbody").innerHTML = d.items.map((f) => {
     const top = f.issues.filter((i) => i.category !== "space").slice(0, 2).map((i) => esc(i.message)).join(" · ");
     return `<tr>
-      <td><input type="checkbox" class="sel" value="${f.id}" data-savings="${f.savings || 0}" data-codec="${esc(f.codec || "")}" ${selected.has(f.id) ? "checked" : ""}></td>
+      <td><input type="checkbox" class="sel" value="${f.id}" data-savings="${f.savings || 0}" data-codec="${esc(f.codec || "")}" data-fix="${esc(f.fix || "")}" ${selected.has(f.id) ? "checked" : ""}></td>
       <td class="poster-col"><a href="#" data-id="${f.id}" class="poster" tabindex="-1">${posterImg(f.id)}</a></td>
       <td class="name"><a href="#" data-id="${f.id}"><div class="f">${esc(f.name)}</div></a><div class="d">${esc(f.folder)}</div>${top ? `<div class="issues-mini">${top}</div>` : ""}${f.error ? `<div class="issues-mini">${esc(f.error)}</div>` : ""}</td>
       <td>${esc(f.video)}</td><td>${esc(f.audio)}</td>
@@ -288,11 +288,13 @@ async function loadFiles() {
 function posterImg(id) {
   return `<img src="/api/poster/${id}" alt="" loading="lazy" decoding="async" onerror="this.remove()">`;
 }
-function toggleSel(c) { c.checked ? selected.set(+c.value, { savings: +c.dataset.savings, codec: c.dataset.codec }) : selected.delete(+c.value); }
+function toggleSel(c) { c.checked ? selected.set(+c.value, { savings: +c.dataset.savings, codec: c.dataset.codec, fix: c.dataset.fix }) : selected.delete(+c.value); }
 function selIds(test) { return [...selected].filter(([, v]) => test(v)).map(([id]) => id); }
 function updateSel() {
   const conv = selIds((v) => v.savings > 0).length, rep = selIds((v) => v.codec === "hevc").length;
   $("#queue-selected").disabled = !conv; $("#queue-selected").textContent = conv ? `Convert selected (${conv})` : "Convert selected";
+  const fix = selIds((v) => v.fix).length;
+  $("#fix-selected").disabled = !fix; $("#fix-selected").textContent = fix ? `Fix playback (${fix})` : "Fix playback";
   $("#repair-selected").disabled = !rep; $("#repair-selected").textContent = rep ? `Repair selected (${rep})` : "Repair selected";
 }
 let qTimer;
@@ -306,6 +308,16 @@ $("#repair-selected").addEventListener("click", () => run(async () => {
   if (!confirm(`Repair ${ids.length} file(s)? Each is copied with its video stream headers rebuilt (nothing re-encoded), checked, then swapped in. Repairs start right away.`)) return;
   const r = await api("/api/jobs", { method: "POST", body: { file_ids: ids, kind: "repair" } });
   selected.clear(); toast(`${r.added} repair(s) queued. Follow them on the Convert page.`); loadFiles();
+}));
+$("#fix-selected").addEventListener("click", () => run(async () => {
+  const ids = selIds((v) => v.fix);
+  const relabel = selIds((v) => v.fix === "relabel").length, reencode = ids.length - relabel;
+  const parts = [];
+  if (relabel) parts.push(`${relabel} get a level fix (lossless, seconds each, starts right away)`);
+  if (reencode) parts.push(`${reencode} get re-encoded to HEVC (kept even if not smaller, as long as it's at most 15% bigger)`);
+  if (!confirm(`Fix playback for ${ids.length} file(s)? ${parts.join("; ")}. Every result is checked before it replaces the original.`)) return;
+  const r = await api("/api/jobs", { method: "POST", body: { file_ids: ids, kind: "fix" } });
+  selected.clear(); toast(`${r.added} fix(es) queued. Follow them on the Convert page.`); loadFiles();
 }));
 $("#queue-selected").addEventListener("click", () => run(async () => {
   const r = await api("/api/jobs", { method: "POST", body: { file_ids: selIds((v) => v.savings > 0) } });
@@ -343,7 +355,12 @@ async function showDetail(id) {
     ${f.probe_error ? `<div class="error-box"><b>Couldn't read this file:</b> ${esc(f.error_explained)}<div class="muted" style="font-size:12px;margin-top:4px">ffmpeg said: ${esc(f.probe_error)}</div><div class="muted" style="font-size:12px;margin-top:4px">Fix it by replacing the file (for example, download it again), or ignore or delete it below.</div></div>` : ""}
     ${f.ignored ? `<p class="muted">This file is <b>ignored</b>: it's left out of reports, counts, conversions and scans.</p>` : ""}
     ${p.deep ? deepHtml(p.deep) : ""}
-    <div class="row">${f.savings ? `<button class="primary" id="d-queue">Convert to HEVC</button>` : ""}<button id="d-recheck">Re-check this file</button><button id="d-ignore">${f.ignored ? "Stop ignoring" : "Ignore"}</button><button id="d-delete" class="danger">Delete file</button>${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-repair" title="Rebuilds the video's stream headers without re-encoding. Fast and lossless.">Repair</button>` : ""}${f.test_clips ? `<button id="d-clips-del" title="Remove the Nativarr Test Clips folder for this library">Delete test clips (${f.test_clips})</button>` : ""}${f.probe ? `<button id="d-clip" title="Copies the first 10 minutes with rebuilt headers and simple audio, so you can test it on your TV">Make test clip</button>` : ""}${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-deep">${p.deep ? "Run deep check again" : "Deep check"}</button>` : ""}</div>`;
+    <div class="row">${a.fix ? `<button class="primary" id="d-fix" title="${a.fix.action === "relabel" ? "Rewrites the level in the video headers. Nothing is re-encoded." : "Re-encodes the video to plain HEVC the device can decode. Kept even if it isn't smaller."}">${esc(a.fix.label)}</button>` : ""}${f.savings ? `<button class="${a.fix ? "" : "primary"}" id="d-queue">Convert to HEVC</button>` : ""}<button id="d-recheck">Re-check this file</button><button id="d-ignore">${f.ignored ? "Stop ignoring" : "Ignore"}</button><button id="d-delete" class="danger">Delete file</button>${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-repair" title="Rebuilds the video's stream headers without re-encoding. Fast and lossless.">Repair</button>` : ""}${f.test_clips ? `<button id="d-clips-del" title="Remove the Nativarr Test Clips folder for this library">Delete test clips (${f.test_clips})</button>` : ""}${f.probe ? `<button id="d-clip" title="Copies the first 10 minutes with rebuilt headers and simple audio, so you can test it on your TV">Make test clip</button>` : ""}${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-deep">${p.deep ? "Run deep check again" : "Deep check"}</button>` : ""}</div>`;
+  $("#d-fix")?.addEventListener("click", () => run(async () => {
+    await api("/api/jobs", { method: "POST", body: { file_ids: [f.id], kind: "fix" } });
+    toast(a.fix.action === "relabel" ? "Level fix queued: it starts right away and takes seconds." : "Re-encode queued. Follow it on the Convert page.");
+    $("#detail").close(); if (current === "library") loadFiles();
+  }));
   $("#d-repair")?.addEventListener("click", () => run(async () => {
     if (!confirm("Repair this file? Nativarr copies the whole movie with the video stream headers rebuilt (nothing is re-encoded), checks the copy, then replaces the original. This runs right away and takes a few minutes for a large file.")) return;
     await api("/api/jobs", { method: "POST", body: { file_ids: [f.id], kind: "repair" } });
@@ -438,6 +455,9 @@ function renderWorker(w) {
 }
 function jobResult(j) {
   const msg = esc(j.message || "");
+  if (j.status === "done" && j.kind === "fix" && j.old_size && j.new_size && j.new_size > j.old_size) {
+    return `<div>${gb(j.old_size)} → ${gb(j.new_size)}</div><div class="muted" style="font-size:12px">${msg}</div>`;
+  }
   if (j.status === "done" && j.kind !== "repair" && j.old_size && j.new_size) {
     const saved = j.old_size - j.new_size, pct = Math.round((saved / j.old_size) * 100);
     return `<div><b>${gb(j.old_size)}</b> → <b style="color:var(--ok)">${gb(j.new_size)}</b></div>
@@ -459,7 +479,7 @@ async function loadJobs(quiet) {
   try {
     const jobs = await api("/api/jobs");
     $("#job-table tbody").innerHTML = jobs.map((j) => `<tr>
-      <td class="name"><div class="f">${esc(j.path.split("/").pop())}</div><div class="d">${j.kind === "repair" ? "Repair (no re-encode)" : "Convert to HEVC"}${j.worker_name && j.status !== "queued" ? ` · on ${esc(j.worker_name)}` : ""}</div></td>
+      <td class="name"><div class="f">${esc(j.path.split("/").pop())}</div><div class="d">${{ repair: "Repair (no re-encode)", fix: "Re-encode for direct play" }[j.kind] || "Convert to HEVC"}${j.worker_name && j.status !== "queued" ? ` · on ${esc(j.worker_name)}` : ""}</div></td>
       <td>${(j.status === "running" && (j.message || "").startsWith("Paused")) ? `<span class="pill warning">paused</span>` : `<span class="pill ${j.status}">${j.status}</span>`}</td>
       <td>${j.status === "running" ? `<div class="bar"><div style="width:${j.progress}%"></div></div><span class="muted">${j.progress.toFixed(0)}%</span>` : ""}</td>
       <td>${jobResult(j)}</td>
