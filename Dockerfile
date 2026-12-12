@@ -14,10 +14,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl gnupg \
  && mkdir -p /etc/apt/keyrings \
- && curl -fsSL https://repo.jellyfin.org/jellyfin_team.gpg.key | gpg --dearmor -o /etc/apt/keyrings/jellyfin.gpg \
+ && curl -fsSL --retry 8 --retry-all-errors --retry-delay 20 https://repo.jellyfin.org/jellyfin_team.gpg.key | gpg --dearmor -o /etc/apt/keyrings/jellyfin.gpg \
  && printf 'Types: deb\nURIs: https://repo.jellyfin.org/debian\nSuites: bookworm\nComponents: main\nArchitectures: %s\nSigned-By: /etc/apt/keyrings/jellyfin.gpg\n' \
       "$(dpkg --print-architecture)" > /etc/apt/sources.list.d/jellyfin.sources \
- && apt-get update \
+ && (apt-get update || (sleep 60 && apt-get update)) \
  && (apt-get install -y --no-install-recommends jellyfin-ffmpeg7 || apt-get install -y --no-install-recommends jellyfin-ffmpeg) \
  && "$NATIVARR_FFMPEG" -hide_banner -version | head -1 \
  && apt-get purge -y curl gnupg && apt-get autoremove -y \
