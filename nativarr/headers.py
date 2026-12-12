@@ -107,9 +107,10 @@ def findings(h: dict[str, Any], probe_info: dict[str, Any], profile: dict | None
         return out
     dv_declared = any(v.get("dv_profile") for v in probe_info.get("video") or [])
     if h["tier"] == "High":
-        out.append({"severity": "warning", "category": "video",
-                    "message": "HEVC High tier: some players (including Plex on the Shield) refuse it",
-                    "fix": "Re-encode, or try marking it Main tier if the bitrate allows"})
+        # Confirmed on a Shield TV Pro (2019): High tier HEVC direct plays once the level is within 5.1.
+        out.append({"severity": "info", "category": "video",
+                    "message": "HEVC High tier",
+                    "fix": "Direct plays on the NVIDIA Shield; a few other players may refuse it"})
     if h["dolby_vision_el"]:
         out.append({"severity": "warning", "category": "hdr",
                     "message": "Hidden Dolby Vision enhancement layer (profile 7 dual layer) in the video",
