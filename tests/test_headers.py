@@ -22,8 +22,9 @@ def test_high_tier_is_flagged(tmp_path):
     info = probe.probe(str(f))
     info["deep"] = h
     a = analyze.analyze(info, profiles.get("nvidia_shield_2019"))
-    assert any("High tier" in i["message"] for i in a["issues"])
-    assert a["status"] == "warning"
+    tier = next(i for i in a["issues"] if "High tier" in i["message"])
+    assert tier["severity"] == "info"   # direct plays on the Shield (confirmed on real hardware)
+    assert a["status"] == "ok"
 
 
 def test_not_hevc(tmp_path):
