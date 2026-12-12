@@ -95,6 +95,44 @@ def refresh(section_key: str, path: str | None = None) -> None:
         log.warning("Plex refresh failed: %s", e)
 
 
+def analyze_item(rating_key: str) -> None:
+    """Ask Plex to re-read a file's streams (codec, level, color). Plex decides direct play from these stored
+    details, and a folder refresh doesn't always update them after a file is changed in place."""
+    c, _ = _client()
+    try:
+        r = c.put(f"/library/metadata/{rating_key}/analyze")
+    except httpx.HTTPError as e:
+        raise PlexError(f"Can't reach Plex: {e}") from e
+    finally:
+        c.close()
+    if r.status_code == 401:
+        raise PlexError("Plex rejected the token")
+    if r.status_code >= 400:
+        raise PlexError(f"Plex returned {r.status_code}")
+
+
+def reanalyze_path(path: str) -> bool:
+    """Re-analyze the Plex item for a local file. Returns False if Plex doesn't know the file."""
+    meta = metadata_by_path().get(path) or metadata_by_path(max_age=0).get(path)
+    key = (meta or {}).get("rating_key")
+    if not key:
+        return False
+    analyze_item(str(key))
+    return True
+
+
+def reanalyze_later(path: str, delay: float = 30) -> None:
+    """After Nativarr replaces a file: give Plex's folder refresh a head start, then re-analyze the item."""
+    def run():
+        time.sleep(delay)
+        try:
+            if reanalyze_path(path):
+                log.info("Asked Plex to re-analyze %s", path)
+        except PlexError as e:
+            log.warning("Plex re-analyze failed for %s: %s", path, e)
+    threading.Thread(target=run, daemon=True, name="plex-analyze").start()
+
+
 def _guids(item: dict) -> dict[str, str]:
     ids = {}
     for g in item.get("Guid", []) or []:
@@ -133,7 +171,8 @@ def _build_metadata() -> dict[str, dict[str, Any]]:
                 items = _get_all(f"/library/sections/{sec['key']}/all", s, type=1, includeGuids=1)
                 for m in items:
                     meta = {"kind": "movie", "title": m.get("title"), "year": m.get("year"), "ids": _guids(m),
-                            "edition": m.get("editionTitle"), "section": sec["key"], "thumb": m.get("thumb")}
+                            "edition": m.get("editionTitle"), "section": sec["key"], "thumb": m.get("thumb"),
+                            "rating_key": m.get("ratingKey")}
                     for media in m.get("Media", []):
                         for part in media.get("Part", []):
                             if part.get("file"):
@@ -148,7 +187,8 @@ def _build_metadata() -> dict[str, dict[str, Any]]:
                     meta = {"kind": "episode", "show": e.get("grandparentTitle"), "year": show.get("year"),
                             "ids": _guids(show), "season": e.get("parentIndex"), "episode": e.get("index"),
                             "episode_title": e.get("title"), "section": sec["key"],
-                            "thumb": show.get("thumb") or e.get("grandparentThumb")}
+                            "thumb": show.get("thumb") or e.get("grandparentThumb"),
+                            "rating_key": e.get("ratingKey")}
                     for media in e.get("Media", []):
                         for part in media.get("Part", []):
                             if not part.get("file"):

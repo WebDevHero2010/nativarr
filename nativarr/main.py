@@ -191,6 +191,22 @@ def recheck(fid: int):
     return file_detail(fid)
 
 
+@app.post("/api/files/{fid}/plex-analyze")
+def plex_analyze(fid: int):
+    f = db.one("SELECT path FROM files WHERE id=?", (fid,))
+    if not f:
+        raise HTTPException(404, "File not found")
+    if not plex.configured():
+        raise HTTPException(400, "Connect Plex in Settings first")
+    try:
+        found = plex.reanalyze_path(f["path"])
+    except plex.PlexError as e:
+        raise HTTPException(502, str(e)) from e
+    if not found:
+        raise HTTPException(404, "Plex doesn't list this file. Check the path mapping in Settings, or scan the library in Plex.")
+    return {"ok": True}
+
+
 @app.post("/api/files/{fid}/deep-check")
 def deep_check(fid: int):
     """Read the video's internal headers (tier, hidden Dolby Vision layers, HDR10+)."""

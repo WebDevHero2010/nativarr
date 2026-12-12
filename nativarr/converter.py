@@ -555,6 +555,7 @@ def finalize(job: dict[str, Any], src: str, info: dict, produced: str, s: config
                       st.st_size, st.st_mtime)
     if s.refresh_plex_after_changes and lib and lib.plex_section and plex.configured(s):
         plex.refresh(lib.plex_section, os.path.dirname(final))
+        plex.reanalyze_later(final)
     if final != src:
         db.execute("UPDATE jobs SET path=? WHERE id=?", (final, jid))
     if repair and job.get("relabel"):

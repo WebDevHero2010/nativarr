@@ -9,7 +9,7 @@ SECTIONS = {"MediaContainer": {"Directory": [
     {"key": "3", "type": "artist", "title": "Music", "Location": [{"path": "/volume1/music"}]},
 ]}}
 MOVIES = {"MediaContainer": {"Metadata": [
-    {"title": "Blade Runner 2049", "year": 2017, "Guid": [{"id": "tmdb://335984"}, {"id": "imdb://tt1856101"}],
+    {"ratingKey": "101", "title": "Blade Runner 2049", "year": 2017, "Guid": [{"id": "tmdb://335984"}, {"id": "imdb://tt1856101"}],
      "Media": [{"Part": [{"file": "/volume1/video/Movies/br2049.mkv"}]}]},
 ]}}
 SHOWS = {"MediaContainer": {"Metadata": [
@@ -21,6 +21,9 @@ EPISODES = {"MediaContainer": {"Metadata": [
     {"grandparentRatingKey": "50", "grandparentTitle": "Severance", "parentIndex": 1, "index": 2,
      "title": "Half Loop", "Media": [{"Part": [{"file": "/volume1/video/TV/sev/e1-2.mkv"}]}]},
 ]}}
+
+
+ANALYZED: list[str] = []
 
 
 def handler(request: httpx.Request) -> httpx.Response:
@@ -35,6 +38,9 @@ def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=MOVIES)
     if p == "/library/sections/2/all":
         return httpx.Response(200, json=SHOWS if q.get("type") == "2" else EPISODES)
+    if p == "/library/metadata/101/analyze" and request.method == "PUT":
+        ANALYZED.append("101")
+        return httpx.Response(200)
     if p == "/status/sessions":
         return httpx.Response(200, json={"MediaContainer": {"size": 1}})
     return httpx.Response(404)
@@ -106,3 +112,14 @@ def test_match_report(env, monkeypatch):
     use_fake_plex(monkeypatch)
     rep = plex.match_report(["/media/Movies/br2049.mkv", "/media/Movies/other.mkv"], refresh=True)
     assert rep["matched"] == 1 and rep["our_files"] == 2 and rep["plex_files"] == 2
+
+
+def test_reanalyze_asks_plex_to_reread_the_item(env, monkeypatch):
+    use_fake_plex(monkeypatch)
+    config.save(config.Settings(plex_url="http://plex:32400", plex_token="secret",
+                                path_mappings=[config.PathMapping(plex="/volume1/video", local="/media")]))
+    plex.clear_cache()
+    ANALYZED.clear()
+    assert plex.reanalyze_path("/media/Movies/br2049.mkv") is True
+    assert ANALYZED == ["101"]
+    assert plex.reanalyze_path("/media/Movies/unknown.mkv") is False

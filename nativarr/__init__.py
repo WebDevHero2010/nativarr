@@ -1,6 +1,6 @@
 import os
 
-__version__ = "0.6.1"
+__version__ = "0.6.2"
 
 # This project was called Directarr before 0.3.0. Keep old environment variables working.
 for _key, _value in list(os.environ.items()):

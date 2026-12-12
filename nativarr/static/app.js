@@ -50,6 +50,7 @@ function duration(sec) {
   const h = Math.floor(m / 60), r = m % 60;
   return r ? `${h} h ${r} min` : `${h} h`;
 }
+let plexOn = false;
 let lastScanRunning = false, lastSummaryAt = 0, pollTimer;
 const PHASES = ["listing", "checking", "finishing"];
 
@@ -141,6 +142,7 @@ async function pollStatus() {
     if (s.scan.last_error) parts.push("⚠ " + s.scan.last_error);
     $("#activity").innerHTML = (scanLabel ? `<span class="live"><span class="dot"></span>${esc(scanLabel)}</span>` : "")
       + (parts.length ? `<span class="muted">${scanLabel ? " · " : ""}${esc(parts.join(" · "))}</span>` : "");
+    plexOn = !!s.plex;
     $("#profile-name").textContent = s.profile;
     $("#version").textContent = "Nativarr " + s.version;
     const u = s.update || {}, badge = $("#ver-badge");
@@ -355,7 +357,12 @@ async function showDetail(id) {
     ${f.probe_error ? `<div class="error-box"><b>Couldn't read this file:</b> ${esc(f.error_explained)}<div class="muted" style="font-size:12px;margin-top:4px">ffmpeg said: ${esc(f.probe_error)}</div><div class="muted" style="font-size:12px;margin-top:4px">Fix it by replacing the file (for example, download it again), or ignore or delete it below.</div></div>` : ""}
     ${f.ignored ? `<p class="muted">This file is <b>ignored</b>: it's left out of reports, counts, conversions and scans.</p>` : ""}
     ${p.deep ? deepHtml(p.deep) : ""}
-    <div class="row">${a.fix ? `<button class="primary" id="d-fix" title="${a.fix.action === "relabel" ? "Rewrites the level in the video headers. Nothing is re-encoded." : "Re-encodes the video to plain HEVC the device can decode. Kept even if it isn't smaller."}">${esc(a.fix.label)}</button>` : ""}${f.savings ? `<button class="${a.fix ? "" : "primary"}" id="d-queue">Convert to HEVC</button>` : ""}<button id="d-recheck">Re-check this file</button><button id="d-ignore">${f.ignored ? "Stop ignoring" : "Ignore"}</button><button id="d-delete" class="danger">Delete file</button>${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-repair" title="Rebuilds the video's stream headers without re-encoding. Fast and lossless.">Repair</button>` : ""}${f.test_clips ? `<button id="d-clips-del" title="Remove the Nativarr Test Clips folder for this library">Delete test clips (${f.test_clips})</button>` : ""}${f.probe ? `<button id="d-clip" title="Copies the first 10 minutes with rebuilt headers and simple audio, so you can test it on your TV">Make test clip</button>` : ""}${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-deep">${p.deep ? "Run deep check again" : "Deep check"}</button>` : ""}</div>`;
+    <div class="row">${a.fix ? `<button class="primary" id="d-fix" title="${a.fix.action === "relabel" ? "Rewrites the level in the video headers. Nothing is re-encoded." : "Re-encodes the video to plain HEVC the device can decode. Kept even if it isn't smaller."}">${esc(a.fix.label)}</button>` : ""}${f.savings ? `<button class="${a.fix ? "" : "primary"}" id="d-queue">Convert to HEVC</button>` : ""}<button id="d-recheck">Re-check this file</button>${plexOn ? `<button id="d-plex" title="Plex decides direct play from what it stored about the file. Use this after a file was fixed or replaced.">Make Plex re-read this file</button>` : ""}<button id="d-ignore">${f.ignored ? "Stop ignoring" : "Ignore"}</button><button id="d-delete" class="danger">Delete file</button>${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-repair" title="Rebuilds the video's stream headers without re-encoding. Fast and lossless.">Repair</button>` : ""}${f.test_clips ? `<button id="d-clips-del" title="Remove the Nativarr Test Clips folder for this library">Delete test clips (${f.test_clips})</button>` : ""}${f.probe ? `<button id="d-clip" title="Copies the first 10 minutes with rebuilt headers and simple audio, so you can test it on your TV">Make test clip</button>` : ""}${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-deep">${p.deep ? "Run deep check again" : "Deep check"}</button>` : ""}</div>`;
+  $("#d-plex")?.addEventListener("click", () => run(async () => {
+    const b = $("#d-plex"); b.disabled = true; b.textContent = "Asking Plex…";
+    try { await api(`/api/files/${f.id}/plex-analyze`, { method: "POST" }); toast("Plex is re-reading the file. Give it a minute, then play it again."); b.textContent = "Plex is re-reading it"; }
+    catch (e) { b.disabled = false; b.textContent = "Make Plex re-read this file"; throw e; }
+  }));
   $("#d-fix")?.addEventListener("click", () => run(async () => {
     await api("/api/jobs", { method: "POST", body: { file_ids: [f.id], kind: "fix" } });
     toast(a.fix.action === "relabel" ? "Level fix queued: it starts right away and takes seconds." : "Re-encode queued. Follow it on the Convert page.");
