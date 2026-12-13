@@ -55,7 +55,7 @@ def test_flags_problem_files(env):
     setup_library(env, files)
     scanner.run_scan()
     by_name = {os.path.basename(r["path"]): r["status"] for r in db.rows("SELECT path, status FROM files")}
-    assert by_name["Styled (2021).mkv"] == "warning"
+    assert by_name["Styled (2021).mkv"] == "ok"  # the Shield draws styled ASS subtitles itself
     if "AV1 Movie (2020).mkv" in by_name:  # only if this ffmpeg has an AV1 encoder
         assert by_name["AV1 Movie (2020).mkv"] == "transcode"
 

@@ -39,9 +39,13 @@ def test_dolby_vision_profiles():
     assert analyze.analyze(info(depth=10, hdr="dolby_vision", dv=4), SHIELD)["status"] == "transcode"
 
 
-def test_styled_subtitles_warn():
-    assert analyze.analyze(info(subs=("subrip", "ass")), SHIELD)["status"] == "warning"
+def test_styled_subtitles():
+    # Plex on the Shield draws ASS itself (confirmed: direct play with ASS subtitles on).
+    assert analyze.analyze(info(subs=("subrip", "ass")), SHIELD)["status"] == "ok"
     assert analyze.analyze(info(subs=("hdmv_pgs_subtitle",)), SHIELD)["status"] == "ok"
+    # Profiles for players that can't still warn.
+    burns = {**SHIELD, "subtitles": {"codecs": ["subrip"], "may_burn_in": ["ass", "ssa"]}}
+    assert analyze.analyze(info(subs=("subrip", "ass")), burns)["status"] == "warning"
 
 
 def test_unplayable_audio():
