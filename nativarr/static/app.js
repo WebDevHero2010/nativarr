@@ -295,6 +295,9 @@ function selIds(test) { return [...selected].filter(([, v]) => test(v)).map(([id
 function updateSel() {
   const conv = selIds((v) => v.savings > 0).length, rep = selIds((v) => v.codec === "hevc").length;
   $("#queue-selected").disabled = !conv; $("#queue-selected").textContent = conv ? `Convert selected (${conv})` : "Convert selected";
+  const all = selected.size;
+  $("#plex-selected").classList.toggle("hidden", !plexOn);
+  $("#plex-selected").disabled = !all; $("#plex-selected").textContent = all ? `Make Plex re-read (${all})` : "Make Plex re-read";
   const fix = selIds((v) => v.fix).length;
   $("#fix-selected").disabled = !fix; $("#fix-selected").textContent = fix ? `Fix playback (${fix})` : "Fix playback";
   $("#repair-selected").disabled = !rep; $("#repair-selected").textContent = rep ? `Repair selected (${rep})` : "Repair selected";
@@ -310,6 +313,11 @@ $("#repair-selected").addEventListener("click", () => run(async () => {
   if (!confirm(`Repair ${ids.length} file(s)? Each is copied with its video stream headers rebuilt (nothing re-encoded), checked, then swapped in. Repairs start right away.`)) return;
   const r = await api("/api/jobs", { method: "POST", body: { file_ids: ids, kind: "repair" } });
   selected.clear(); toast(`${r.added} repair(s) queued. Follow them on the Convert page.`); loadFiles();
+}));
+$("#plex-selected").addEventListener("click", () => run(async () => {
+  const r = await api("/api/plex/reanalyze", { method: "POST", body: { file_ids: [...selected.keys()] } });
+  selected.clear(); loadFiles();
+  toast(`Plex is re-reading ${r.asked} file(s)` + (r.unknown ? `; ${r.unknown} aren't listed in Plex` : "") + ". Give it a few minutes.");
 }));
 $("#fix-selected").addEventListener("click", () => run(async () => {
   const ids = selIds((v) => v.fix);

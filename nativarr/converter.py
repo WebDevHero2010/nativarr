@@ -553,9 +553,6 @@ def finalize(job: dict[str, Any], src: str, info: dict, produced: str, s: config
     lib = next((lb for lb in s.libraries if final.startswith(lb.path.rstrip("/") + "/")), None)
     scanner.scan_file(final, lib.path if lib else os.path.dirname(final), lib.type if lib else "movies",
                       st.st_size, st.st_mtime)
-    if s.refresh_plex_after_changes and lib and lib.plex_section and plex.configured(s):
-        plex.refresh(lib.plex_section, os.path.dirname(final))
-        plex.reanalyze_later(final)
     if final != src:
         db.execute("UPDATE jobs SET path=? WHERE id=?", (final, jid))
     if repair and job.get("relabel"):
@@ -568,6 +565,10 @@ def finalize(job: dict[str, Any], src: str, info: dict, produced: str, s: config
         finish("done", f"Re-encoded for direct play ({change})", new_size)
     else:
         finish("done", f"Saved {_human(old_size - new_size)} ({100 - new_size * 100 / old_size:.0f}%)", new_size)
+    if s.refresh_plex_after_changes and plex.configured(s):
+        def report(text: str, jid: int = jid) -> None:
+            db.execute("UPDATE jobs SET message=COALESCE(message, '') || ? WHERE id=?", (" · " + text, jid))
+        plex.after_change(src, final, lib.plex_section if lib else None, report)
 
 
 FIX_MAX_GROWTH = 1.15  # a playback fix may come out a little bigger; direct play matters more

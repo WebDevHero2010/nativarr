@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 
@@ -27,10 +28,10 @@ def _client(s: config.Settings | None = None) -> tuple[httpx.Client, config.Sett
     return c, s
 
 
-def _get(path: str, s: config.Settings | None = None, timeout: float = 30, **params) -> dict[str, Any]:
+def _get(route: str, s: config.Settings | None = None, timeout: float = 30, **params) -> dict[str, Any]:
     c, _ = _client(s)
     try:
-        r = c.get(path, params=params, timeout=timeout)
+        r = c.get(route, params=params, timeout=timeout)
     except httpx.HTTPError as e:
         raise PlexError(f"Can't reach Plex: {e}") from e
     finally:
@@ -111,26 +112,71 @@ def analyze_item(rating_key: str) -> None:
         raise PlexError(f"Plex returned {r.status_code}")
 
 
+def item_for(path: str) -> dict[str, Any] | None:
+    """What Plex knows about a local file (section, ratingKey...), or None if Plex doesn't list it."""
+    meta = metadata_by_path().get(path)
+    if not meta:  # maybe added to Plex recently; rebuild the list, but not more than once a minute
+        meta = metadata_by_path(max_age=60).get(path)
+    return meta
+
+
 def reanalyze_path(path: str) -> bool:
-    """Re-analyze the Plex item for a local file. Returns False if Plex doesn't know the file."""
-    meta = metadata_by_path().get(path) or metadata_by_path(max_age=0).get(path)
-    key = (meta or {}).get("rating_key")
+    """Re-analyze the Plex item for a local file. Returns False if Plex doesn't list the file."""
+    key = (item_for(path) or {}).get("rating_key")
     if not key:
         return False
     analyze_item(str(key))
     return True
 
 
-def reanalyze_later(path: str, delay: float = 30) -> None:
-    """After Nativarr replaces a file: give Plex's folder refresh a head start, then re-analyze the item."""
+# Plex finishes a folder refresh in the background; analyzing twice covers a refresh that was still running.
+ANALYZE_DELAYS = (30, 120)
+
+
+def after_change(old_path: str, new_path: str, section: str | None = None,
+                 report: Callable[[str], None] | None = None) -> None:
+    """Tell Plex a file was replaced, in the background: refresh its folder, then have Plex re-read the item
+    (Plex decides direct play from the stream details it stored, and a refresh alone doesn't always update
+    them). Works whether or not the library was linked to a Plex library in Settings."""
+    def say(text: str) -> None:
+        log.info("%s: %s", new_path, text)
+        if report:
+            try:
+                report(text)
+            except Exception:  # never let reporting break the Plex steps
+                log.exception("Couldn't record the Plex result")
+
     def run():
-        time.sleep(delay)
         try:
-            if reanalyze_path(path):
-                log.info("Asked Plex to re-analyze %s", path)
+            meta = item_for(old_path) or (item_for(new_path) if new_path != old_path else None)
+            sec = section or (meta or {}).get("section")
+            if not sec:
+                return say("Plex doesn't list this file (check the path mapping in Settings), so it wasn't told")
+            _get(f"/library/sections/{sec}/refresh", path=os.path.dirname(map_to_plex(new_path)))
+            key = (meta or {}).get("rating_key")
+            if new_path != old_path or not key:
+                return say("Plex was asked to rescan the folder")
+            for i, delay in enumerate(ANALYZE_DELAYS):
+                time.sleep(delay)
+                analyze_item(str(key))
+                if i == 0:
+                    say("Plex was asked to re-read it")
         except PlexError as e:
-            log.warning("Plex re-analyze failed for %s: %s", path, e)
-    threading.Thread(target=run, daemon=True, name="plex-analyze").start()
+            say(f"Couldn't tell Plex: {e}")
+        except Exception as e:  # report anything else too, instead of failing silently in a thread
+            log.exception("Telling Plex about %s failed", new_path)
+            say(f"Couldn't tell Plex: {e}")
+    threading.Thread(target=run, daemon=True, name="plex-after-change").start()
+
+
+def map_to_plex(local_path: str) -> str:
+    """The reverse of config.map_plex_path: a local path as Plex sees it."""
+    s = config.load()
+    for m in sorted(s.path_mappings, key=lambda m: len(m.local), reverse=True):
+        local = m.local.rstrip("/")
+        if local and (local_path == local or local_path.startswith(local + "/")):
+            return m.plex.rstrip("/") + local_path[len(local):]
+    return local_path
 
 
 def _guids(item: dict) -> dict[str, str]:

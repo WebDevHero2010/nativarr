@@ -24,6 +24,7 @@ EPISODES = {"MediaContainer": {"Metadata": [
 
 
 ANALYZED: list[str] = []
+REFRESHED: list[tuple[str, str]] = []
 
 
 def handler(request: httpx.Request) -> httpx.Response:
@@ -40,6 +41,9 @@ def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=SHOWS if q.get("type") == "2" else EPISODES)
     if p == "/library/metadata/101/analyze" and request.method == "PUT":
         ANALYZED.append("101")
+        return httpx.Response(200)
+    if p.startswith("/library/sections/") and p.endswith("/refresh"):
+        REFRESHED.append((p.split("/")[3], q.get("path", "")))
         return httpx.Response(200)
     if p == "/status/sessions":
         return httpx.Response(200, json={"MediaContainer": {"size": 1}})
@@ -123,3 +127,40 @@ def test_reanalyze_asks_plex_to_reread_the_item(env, monkeypatch):
     assert plex.reanalyze_path("/media/Movies/br2049.mkv") is True
     assert ANALYZED == ["101"]
     assert plex.reanalyze_path("/media/Movies/unknown.mkv") is False
+
+
+def _wait_for(results, n=1, timeout=5.0):
+    import time
+    end = time.time() + timeout
+    while len(results) < n and time.time() < end:
+        time.sleep(0.02)
+    return results
+
+
+def test_after_change_works_without_linked_library(env, monkeypatch):
+    use_fake_plex(monkeypatch)
+    monkeypatch.setattr(plex, "ANALYZE_DELAYS", (0, 0))
+    ANALYZED.clear(); REFRESHED.clear()
+    said = []
+    plex.after_change("/media/Movies/br2049.mkv", "/media/Movies/br2049.mkv", None, said.append)
+    _wait_for(said)
+    _wait_for(ANALYZED, 2)
+    assert REFRESHED == [("1", "/volume1/video/Movies")]   # Plex's own path for the folder
+    assert ANALYZED == ["101", "101"]
+    assert said == ["Plex was asked to re-read it"]
+
+
+def test_after_change_reports_files_plex_doesnt_list(env, monkeypatch):
+    use_fake_plex(monkeypatch)
+    said = []
+    plex.after_change("/media/Movies/nope.mkv", "/media/Movies/nope.mkv", None, said.append)
+    assert "doesn't list" in _wait_for(said)[0]
+
+
+def test_after_change_renamed_file_rescans_folder(env, monkeypatch):
+    use_fake_plex(monkeypatch)
+    ANALYZED.clear(); REFRESHED.clear()
+    said = []
+    plex.after_change("/media/Movies/br2049.mkv", "/media/Movies/br2049.mp4", None, said.append)
+    assert _wait_for(said)[0] == "Plex was asked to rescan the folder"
+    assert REFRESHED == [("1", "/volume1/video/Movies")] and ANALYZED == []

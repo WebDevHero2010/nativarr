@@ -207,6 +207,29 @@ def plex_analyze(fid: int):
     return {"ok": True}
 
 
+@app.post("/api/plex/reanalyze")
+def plex_reanalyze_many(data: dict = Body(...)):
+    """Have Plex re-read several files (for example ones fixed before Nativarr told Plex by itself)."""
+    if not plex.configured():
+        raise HTTPException(400, "Connect Plex in Settings first")
+    ids = [int(i) for i in data.get("file_ids", [])][:2000]
+    paths = [r["path"] for r in (db.one("SELECT path FROM files WHERE id=?", (i,)) for i in ids) if r]
+    try:
+        known = [p for p in paths if plex.item_for(p)]
+    except plex.PlexError as e:
+        raise HTTPException(502, str(e)) from e
+
+    def run():
+        for p in known:
+            try:
+                plex.reanalyze_path(p)
+            except plex.PlexError as e:
+                log.warning("Plex re-analyze failed for %s: %s", p, e)
+            time.sleep(0.5)  # Plex queues these; don't flood it
+    threading.Thread(target=run, daemon=True, name="plex-reanalyze").start()
+    return {"asked": len(known), "unknown": len(paths) - len(known)}
+
+
 @app.post("/api/files/{fid}/deep-check")
 def deep_check(fid: int):
     """Read the video's internal headers (tier, hidden Dolby Vision layers, HDR10+)."""
