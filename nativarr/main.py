@@ -122,10 +122,21 @@ SORTS = {"path": "path", "size": "size DESC", "savings": "savings DESC", "status
                   "WHEN 'manual' THEN 3 WHEN 'check' THEN 4 ELSE 5 END, path"}
 
 
-@app.get("/api/files")
-def files(status: str = "", q: str = "", issue: str = "", candidates: bool = False, sort: str = "path",
-          limit: int = 100, offset: int = 0, needs: str = ""):
+def group_of(path: str, library: str) -> str:
+    """The show (TV) or movie folder a file belongs to: the first folder under the library."""
+    rel = path[len(library.rstrip("/")) + 1:] if path.startswith(library.rstrip("/") + "/") else os.path.basename(path)
+    first, sep, _ = rel.partition("/")
+    return first if sep else os.path.splitext(first)[0]
+
+
+def _file_filters(status: str, q: str, issue: str, candidates: bool, needs: str, library: str = "",
+                  group: str = "") -> tuple[str, list]:
     where, params = [], []
+    if library and group:  # one show / movie folder
+        root = library.rstrip("/")
+        where.append("library=? AND (path LIKE ? ESCAPE '\\' OR path LIKE ? ESCAPE '\\')")
+        esc = lambda t: t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        params += [library, f"{esc(root)}/{esc(group)}/%", f"{esc(root)}/{esc(group)}.%"]
     if needs == "any":  # everything that has something to do
         where.append("action IN ('fix_level','reencode','convert','manual')")
     elif needs:
@@ -146,7 +157,13 @@ def files(status: str = "", q: str = "", issue: str = "", candidates: bool = Fal
         params.append(f"%{issue}%")
     if candidates:
         where.append("savings > 0")
-    clause = ("WHERE " + " AND ".join(where)) if where else ""
+    return ("WHERE " + " AND ".join(where)) if where else "", params
+
+
+@app.get("/api/files")
+def files(status: str = "", q: str = "", issue: str = "", candidates: bool = False, sort: str = "path",
+          limit: int = 100, offset: int = 0, needs: str = "", library: str = "", group: str = ""):
+    clause, params = _file_filters(status, q, issue, candidates, needs, library, group)
     total = db.one(f"SELECT COUNT(*) n FROM files {clause}", params)["n"]
     rows = db.rows(f"SELECT id, path, library, kind, size, status, savings, analysis, probe, probe_error, ignored, "
                    f"(SELECT status FROM jobs WHERE jobs.file_id=files.id AND jobs.status IN ('queued','running') "
@@ -173,6 +190,46 @@ def files(status: str = "", q: str = "", issue: str = "", candidates: bool = Fal
                                         if r["probe_error"] else None),
         })
     return {"total": total, "items": items}
+
+
+@app.get("/api/files/groups")
+def file_groups(status: str = "", q: str = "", issue: str = "", candidates: bool = False, needs: str = "",
+                limit: int = 100, offset: int = 0, sort: str = "name"):
+    """Files grouped by show (or movie folder), with what each group needs. Uses the same filters as the list."""
+    clause, params = _file_filters(status, q, issue, candidates, needs)
+    groups: dict[tuple[str, str], dict[str, Any]] = {}
+    for r in db.rows(f"SELECT id, path, library, kind, size, savings, action, status FROM files {clause} "
+                     f"ORDER BY path", params):
+        key = (r["library"], group_of(r["path"], r["library"]))
+        g = groups.get(key)
+        if not g:
+            g = groups[key] = {"library": r["library"], "group": key[1], "kind": r["kind"], "files": 0, "size": 0,
+                               "savings": 0, "needs": {}, "transcode": 0, "first_id": r["id"], "doable": 0}
+        g["files"] += 1
+        g["size"] += r["size"] or 0
+        g["savings"] += r["savings"] or 0
+        a = r["action"] or "none"
+        g["needs"][a] = g["needs"].get(a, 0) + 1
+        g["doable"] += a in ("fix_level", "reencode", "convert")
+        g["transcode"] += r["status"] == "transcode"
+    items = list(groups.values())
+    order = {"name": lambda g: g["group"].lower(), "size": lambda g: -g["size"],
+             "needs": lambda g: (-g["doable"], -g["transcode"], g["group"].lower()),
+             "savings": lambda g: -g["savings"]}
+    items.sort(key=order.get(sort, order["name"]))
+    for g in items:
+        g["library_name"] = os.path.basename(g["library"].rstrip("/"))
+    return {"total": len(items), "items": items[offset:offset + min(limit, 500)]}
+
+
+@app.post("/api/jobs/group")
+def queue_group(data: dict = Body(...)):
+    """Do what's needed for every file in one show or movie folder."""
+    clause, params = _file_filters("", "", "", False, "", str(data.get("library", "")), str(data.get("group", "")))
+    if not data.get("library") or not data.get("group"):
+        raise HTTPException(400, "Pick a show")
+    ids = [r["id"] for r in db.rows(f"SELECT id FROM files {clause}", params)]
+    return {"added": converter.enqueue(ids, kind="auto"), "files": len(ids)}
 
 
 @app.get("/api/files/needs")
@@ -543,12 +600,15 @@ def rename_preview():
 
 @app.get("/api/renames")
 def rename_list(status: str = "pending", q: str = ""):
-    order = "applied_at DESC, old_path" if status == "applied" else "old_path"
-    if q:
-        like = f"%{q}%"
-        return db.rows(f"SELECT * FROM renames WHERE status=? AND (old_path LIKE ? OR new_path LIKE ?) "
-                       f"ORDER BY {order} LIMIT 5000", (status, like, like))
-    return db.rows(f"SELECT * FROM renames WHERE status=? ORDER BY {order} LIMIT 5000", (status,))
+    order = "r.applied_at DESC, r.old_path" if status == "applied" else "r.old_path"
+    sql = ("SELECT r.*, f.library FROM renames r LEFT JOIN files f ON f.id = r.file_id WHERE r.status=?"
+           + (" AND (r.old_path LIKE ? OR r.new_path LIKE ?)" if q else "") + f" ORDER BY {order} LIMIT 5000")
+    rows = db.rows(sql, (status, f"%{q}%", f"%{q}%") if q else (status,))
+    for r in rows:  # the show (or movie folder) each rename belongs to, for grouping on the page
+        lib = r.get("library") or os.path.dirname(os.path.dirname(r["old_path"]))
+        r["group"] = group_of(r["new_path"] or r["old_path"], lib) if status in ("pending", "applied") and r["new_path"] \
+            else group_of(r["old_path"], lib)
+    return rows
 
 
 @app.get("/api/renames/counts")

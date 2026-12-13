@@ -146,3 +146,29 @@ def test_sonarr_hook(env, monkeypatch):
     c.post("/api/hooks/new-files", json={"eventType": "Download"}, headers={"user-agent": "Sonarr/4.0"})
     assert scanner._check_now.is_set() and scanner.newfiles["reason"] == "Download from Sonarr"
     scanner._check_now.clear()
+
+
+@ffmpeg_only
+def test_shows_view_and_queue_whole_show(env):
+    import shutil
+    from fastapi.testclient import TestClient
+    from nativarr import db, main, scanner
+    path = _library(env, "Show - S01E01.mkv", ["-b:v", "1M", "-x265-params", "level-idc=62:log-level=error",
+                                               "-preset", "ultrafast"])
+    shutil.copyfile(path, path.with_name("Show - S01E02.mkv"))
+    other = env / "media" / "TV" / "Other_Show (2020)"   # underscore: must not match "Other Show" as a pattern
+    other.mkdir()
+    shutil.copyfile(path, other / "Other - S01E01.mkv")
+    scanner.run_scan()
+    c = TestClient(main.app)
+    d = c.get("/api/files/groups", params={"sort": "needs"}).json()
+    by = {g["group"]: g for g in d["items"]}
+    assert by["Show (2016)"]["files"] == 2 and by["Show (2016)"]["needs"] == {"fix_level": 2}
+    assert by["Show (2016)"]["doable"] == 2 and by["Show (2016)"]["library_name"] == "TV"
+    lib = by["Show (2016)"]["library"]
+    files = c.get("/api/files", params={"library": lib, "group": "Show (2016)"}).json()
+    assert files["total"] == 2
+    r = c.post("/api/jobs/group", json={"library": lib, "group": "Show (2016)"}).json()
+    assert r == {"added": 2, "files": 2}
+    assert {j["kind"] for j in db.rows("SELECT kind FROM jobs")} == {"repair"}
+    assert c.get("/api/files", params={"library": lib, "group": "Other_Show (2020)"}).json()["total"] == 1

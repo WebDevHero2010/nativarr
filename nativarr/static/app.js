@@ -317,13 +317,26 @@ $("#scan-btn").addEventListener("click", () => run(async () => { await api("/api
 $("#full-scan-btn").addEventListener("click", () => run(async () => { await api("/api/scan?full=true", { method: "POST" }); toast("Full rescan started"); pollStatus(); }));
 
 // ------------------------------------------------------------------ library
-let page = 0, issueFilter = "";
+let page = 0, issueFilter = "", libView = "files", groupFilter = null;
 const PAGE = 100;
 const selected = new Map(); // id -> {savings, codec}
+function libFilters() {
+  return { q: $("#f-q").value, needs: $("#f-needs").value, status: $("#f-status").value,
+    candidates: $("#f-cand").checked, issue: issueFilter, limit: PAGE, offset: page * PAGE };
+}
 async function loadFiles() {
   loadNeedsCounts();
-  const p = new URLSearchParams({ q: $("#f-q").value, needs: $("#f-needs").value, status: $("#f-status").value, sort: $("#f-sort").value,
-    candidates: $("#f-cand").checked, issue: issueFilter, limit: PAGE, offset: page * PAGE });
+  const grouped = libView === "groups";
+  $("#file-table").closest(".table-wrap").classList.toggle("hidden", grouped);
+  $("#group-wrap").classList.toggle("hidden", !grouped);
+  $("#file-actions").classList.toggle("hidden", grouped);
+  $("#f-q").placeholder = grouped ? "Search shows and movies" : "Search file names";
+  $("#group-chip").classList.toggle("hidden", grouped || !groupFilter);
+  if (groupFilter) $("#group-chip").innerHTML = `<span>Showing <b>${esc(groupFilter.group)}</b></span><button class="small" id="group-clear">Show all files</button>`;
+  $("#group-clear")?.addEventListener("click", () => { groupFilter = null; page = 0; loadFiles(); });
+  if (grouped) return loadGroups();
+  const p = new URLSearchParams({ ...libFilters(), sort: $("#f-sort").value,
+    ...(groupFilter ? { library: groupFilter.library, group: groupFilter.group } : {}) });
   const d = await api("/api/files?" + p);
   $("#lib-count").textContent = `${d.total} file${d.total === 1 ? "" : "s"}` + (issueFilter ? ` with “${issueFilter}” (clear search to reset)` : "");
   $("#page").textContent = `Page ${page + 1} of ${Math.max(1, Math.ceil(d.total / PAGE))}`;
@@ -371,6 +384,45 @@ async function loadNeedsCounts() {
     o.textContent = count === null ? base : `${base} (${num(count)})`;
   });
 }
+const NEED_ORDER = ["fix_level", "reencode", "convert", "manual", "unreadable", "check"];
+async function loadGroups() {
+  const sort = { path: "name", size: "size", needs: "needs", savings: "savings" }[$("#f-sort").value] || "name";
+  const d = await api("/api/files/groups?" + new URLSearchParams({ ...libFilters(), sort }));
+  $("#lib-count").textContent = `${num(d.total)} show${d.total === 1 ? "" : "s"} and movie folders`;
+  $("#page").textContent = `Page ${page + 1} of ${Math.max(1, Math.ceil(d.total / PAGE))}`;
+  $("#prev").disabled = page === 0; $("#next").disabled = (page + 1) * PAGE >= d.total;
+  $("#group-table tbody").innerHTML = d.items.map((g, i) => {
+    const chips = NEED_ORDER.filter((k) => g.needs[k]).map((k) =>
+      `<span class="nchip ${k}">${esc({ fix_level: "Fix level", reencode: "Re-encode", convert: "Convert", manual: "Needs a look", unreadable: "Unreadable", check: "Check" }[k])} ${num(g.needs[k])}</span>`).join("");
+    const unit = g.kind === "tv" ? "episode" : "file";
+    return `<tr>
+      <td class="poster-col"><a href="#" class="poster" data-open="${i}" tabindex="-1">${posterImg(g.first_id)}</a></td>
+      <td class="name"><a href="#" data-open="${i}"><div class="gname">${esc(g.group)}</div></a><div class="d">${esc(g.library_name)} · ${num(g.files)} ${unit}${g.files === 1 ? "" : "s"}${g.transcode ? ` · <span style="color:var(--bad)">${num(g.transcode)} will transcode</span>` : ""}</div></td>
+      <td class="num">${gb(g.size)}${g.savings ? `<div class="muted" style="font-size:12px">−${gb(g.savings)} possible</div>` : ""}</td>
+      <td><div class="chips">${chips || '<span class="muted">Plays fine</span>'}</div></td>
+      <td class="acts">${g.doable ? `<button class="small primary" data-gdo="${i}">Do what's needed (${num(g.doable)})</button>` : ""}<button class="small" data-open="${i}">Open</button></td></tr>`;
+  }).join("") || `<tr><td colspan="5" class="muted">Nothing matches.</td></tr>`;
+  $$("#group-table [data-open]").forEach((el) => el.addEventListener("click", (e) => {
+    e.preventDefault();
+    const g = d.items[+el.dataset.open];
+    groupFilter = { library: g.library, group: g.group }; libView = "files"; page = 0;
+    $$("#lib-view button").forEach((b) => b.classList.toggle("active", b.dataset.v === "files"));
+    loadFiles();
+  }));
+  $$("#group-table [data-gdo]").forEach((b) => b.addEventListener("click", () => run(async () => {
+    const g = d.items[+b.dataset.gdo];
+    const parts = [["fix_level", "level fix (lossless, seconds each)"], ["reencode", "re-encode to HEVC"], ["convert", "convert to save space"]]
+      .filter(([k]) => g.needs[k]).map(([k, t]) => `${g.needs[k]} × ${t}`);
+    if (!confirm(`${g.group}: queue ${g.doable} file(s)?\n\n${parts.join("\n")}\n\nEvery result is checked before it replaces the original.`)) return;
+    b.disabled = true;
+    const r = await api("/api/jobs/group", { method: "POST", body: { library: g.library, group: g.group } });
+    toast(`${g.group}: ${r.added} queued. Follow them on the Convert page.`); needsAt = 0; loadFiles();
+  })));
+}
+$$("#lib-view button").forEach((b) => b.addEventListener("click", () => {
+  $$("#lib-view button").forEach((x) => x.classList.toggle("active", x === b));
+  libView = b.dataset.v; page = 0; if (libView === "groups") groupFilter = null; loadFiles();
+}));
 function posterImg(id) {
   return `<img src="/api/poster/${id}" alt="" loading="lazy" decoding="async" onerror="this.remove()">`;
 }
@@ -522,14 +574,31 @@ async function loadRenames() {
   $("#r-help").textContent = R_HELP[status];
   $("#r-col-a").textContent = status === "applied" ? "Old name" : "Current";
   $("#r-col-b").textContent = status === "applied" ? "Renamed to" : "New name";
-  $("#rename-table tbody").innerHTML = rRows.map((r) => `<tr>
+  // Group by show (or movie folder), keeping the order the server gave (newest first under Renamed).
+  const groups = new Map();
+  rRows.forEach((r) => { const k = r.group || ""; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(r); });
+  const many = [...groups.values()].some((rows) => rows.length > 1);  // headers help only when shows have several files
+  rRows = [...groups.values()].flat();
+  let gi = 0;
+  const header = (name, rows) => `<tr class="rgroup"><td>${canPick ? `<input type="checkbox" class="rg" data-g="${gi}">` : ""}</td>
+    <td colspan="4"><b>${esc(name || "Other")}</b> <span class="muted">· ${num(rows.length)} file${rows.length === 1 ? "" : "s"}</span></td></tr>`;
+  const rowHtml = (r, g) => `<tr data-grp="${g}">
     <td>${canPick ? `<input type="checkbox" class="rs" value="${r.id}">` : ""}</td>
     <td class="name"><div class="f">${esc(r.old_path.split("/").pop())}</div><div class="d">${esc(r.old_path.split("/").slice(0, -1).join("/"))}</div></td>
     <td class="name">${r.new_path ? `<div class="f">${esc(r.new_path.split("/").pop())}</div><div class="d">${esc(r.new_path.split("/").slice(0, -1).join("/"))}</div>` : ""}${r.note ? `<div class="issues-mini">${esc(r.note)}</div>` : ""}</td>
     <td>${r.source === "plex" ? "Plex" : r.source === "filename" ? "File name" : ""}${status === "applied" && r.applied_at ? `<div class="muted" style="font-size:12px">${ago(r.applied_at)}</div>` : ""}</td>
-    <td>${status === "applied" ? `<button class="small undo" data-id="${r.id}">Undo</button>` : ""}</td></tr>`).join("")
+    <td>${status === "applied" ? `<button class="small undo" data-id="${r.id}">Undo</button>` : ""}</td></tr>`;
+  $("#rename-table tbody").innerHTML = [...groups.entries()].map(([name, rows]) => {
+    const html = (many ? header(name, rows) : "") + rows.map((r) => rowHtml(r, gi)).join("");
+    gi++;
+    return html;
+  }).join("")
     || `<tr><td colspan="5" class="muted">${$("#r-q").value ? "Nothing matches that search." : status === "pending" ? "Nothing here. Click “Find files to rename” to check your library." : "Nothing here."}</td></tr>`;
-  $$("#rename-table .rs").forEach((c) => c.addEventListener("change", () => { c.checked ? rsel.add(+c.value) : rsel.delete(+c.value); updRsel(); }));
+  $$("#rename-table .rs").forEach((c) => c.addEventListener("change", () => { c.checked ? rsel.add(+c.value) : rsel.delete(+c.value); syncGroupBoxes(); updRsel(); }));
+  $$("#rename-table .rg").forEach((g) => g.addEventListener("change", () => {
+    $$(`#rename-table tr[data-grp="${g.dataset.g}"] .rs`).forEach((c) => { c.checked = g.checked; c.checked ? rsel.add(+c.value) : rsel.delete(+c.value); });
+    updRsel();
+  }));
   $$("#rename-table .undo").forEach((b) => b.addEventListener("click", () => run(async () => {
     const r = await api("/api/renames/undo", { method: "POST", body: { ids: [+b.dataset.id] } });
     toast(r.undone ? "Rename undone" + (r.plex ? `. ${r.plex}` : "") : r.errors[0]); loadRenames();
@@ -555,6 +624,13 @@ $("#undo-btn").addEventListener("click", () => run(async () => {
   toast(`Undid ${r.undone} rename(s)` + (r.errors.length ? `, ${r.errors.length} failed: ${r.errors[0]}` : "") + (r.plex ? `. ${r.plex}` : ""));
   loadRenames();
 }));
+function syncGroupBoxes() {
+  $$("#rename-table .rg").forEach((g) => {
+    const boxes = $$(`#rename-table tr[data-grp="${g.dataset.g}"] .rs`);
+    const on = boxes.filter((c) => c.checked).length;
+    g.checked = on === boxes.length && on > 0; g.indeterminate = on > 0 && on < boxes.length;
+  });
+}
 function updRsel() {
   const n = rsel.size;
   $("#apply-btn").disabled = !n; $("#dismiss-btn").disabled = !n; $("#undo-btn").disabled = !n;
@@ -563,7 +639,7 @@ function updRsel() {
   $("#dismiss-btn").textContent = n ? `Ignore selected (${num(n)})` : "Ignore selected";
   $("#r-selcount").textContent = rRows.length ? `${num(n)} of ${num(rRows.length)} selected` : "";
 }
-$("#rsel-all").addEventListener("change", (e) => { $$("#rename-table .rs").forEach((c) => { c.checked = e.target.checked; c.checked ? rsel.add(+c.value) : rsel.delete(+c.value); }); updRsel(); });
+$("#rsel-all").addEventListener("change", (e) => { $$("#rename-table .rs").forEach((c) => { c.checked = e.target.checked; c.checked ? rsel.add(+c.value) : rsel.delete(+c.value); }); syncGroupBoxes(); updRsel(); });
 $("#preview-btn").addEventListener("click", () => run(async () => {
   $("#rename-msg").textContent = "Checking names…";
   const c = await api("/api/renames/preview", { method: "POST" });

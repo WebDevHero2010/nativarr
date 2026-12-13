@@ -86,6 +86,11 @@
 
   <!-- Library -->
   <section id="library" class="tab">
+    <div class="seg" id="lib-view">
+      <button data-v="files" class="active">Files</button>
+      <button data-v="groups">Shows &amp; movies</button>
+    </div>
+    <div id="group-chip" class="group-chip hidden"></div>
     <div class="filters">
       <input id="f-q" type="search" placeholder="Search file names">
       <select id="f-needs" title="What each file needs">
@@ -114,7 +119,7 @@
       </select>
       <label class="check"><input id="f-cand" type="checkbox"> Only space-saving candidates</label>
     </div>
-    <div class="row">
+    <div class="row" id="file-actions">
       <button id="do-selected" class="primary" disabled title="Queues what the Needs column says for each selected file: Fix level, Re-encode or Convert. Files that need a look are left alone.">Do what's needed</button>
       <button id="plex-selected" disabled class="hidden" title="Plex decides direct play from what it stored about each file. Use this after files were fixed or replaced.">Make Plex re-read</button>
       <button id="repair-selected" disabled title="Rebuild the video stream headers of the selected HEVC files (no re-encode)">Repair selected</button>
@@ -123,6 +128,12 @@
     <div class="table-wrap">
       <table id="file-table">
         <thead><tr><th><input type="checkbox" id="sel-all"></th><th class="poster-col"></th><th>File</th><th>Video</th><th>Audio</th><th>Size</th><th>Plays as</th><th class="needs-col">Needs</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div class="table-wrap hidden" id="group-wrap">
+      <table id="group-table">
+        <thead><tr><th class="poster-col"></th><th>Show or movie</th><th>Size</th><th class="needs-col">Needs</th><th></th></tr></thead>
         <tbody></tbody>
       </table>
     </div>

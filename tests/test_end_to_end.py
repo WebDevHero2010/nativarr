@@ -241,6 +241,7 @@ def test_bulk_undo_and_counts(env):
     c = TestClient(main.app)
     assert c.get("/api/renames/counts").json() == {"applied": 2}
     assert len(c.get("/api/renames?status=applied&q=Arrival").json()) == 1
+    assert {r["group"] for r in c.get("/api/renames?status=applied").json()} == {"Inception (2010)", "Arrival (2016)"}
     r = c.post("/api/renames/undo", json={"ids": ids}).json()
     assert r["undone"] == 2 and not r["errors"]
     assert (movies / "Inception.2010.1080p" / "inception.mkv").exists()

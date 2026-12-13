@@ -177,3 +177,12 @@ button.danger:hover:not(:disabled) { border-color: var(--bad); background: #f851
 .pact { display: grid; grid-template-columns: 180px 1fr 56px; gap: 4px 12px; align-items: center; padding: 6px 0; border-top: 1px solid var(--border); }
 .pact:first-child { border-top: 0; }
 .pact .sub { font-size: 12px; color: var(--muted); grid-column: 2 / 4; margin-top: -2px; }
+
+/* Library: shows view */
+.group-chip { display: inline-flex; align-items: center; gap: 8px; margin: 10px 0 0; padding: 6px 10px; border-radius: 8px; background: var(--panel2); }
+.group-chip button { padding: 2px 8px; }
+#group-table .gname { font-weight: 600; }
+#group-table .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+#group-table td.acts { white-space: nowrap; text-align: right; }
+#group-table td.acts button { margin-left: 6px; }
+#rename-table tr.rgroup td { background: var(--panel2); padding-top: 8px; padding-bottom: 8px; }
