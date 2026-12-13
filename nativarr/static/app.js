@@ -519,7 +519,7 @@ $("#preview-btn").addEventListener("click", () => run(async () => {
 $("#apply-btn").addEventListener("click", () => run(async () => {
   if (!confirm(`Rename ${rsel.size} file(s)? You can undo each one afterwards.`)) return;
   const r = await api("/api/renames/apply", { method: "POST", body: { ids: [...rsel] } });
-  toast(`Renamed ${r.renamed} file(s)` + (r.errors.length ? `, ${r.errors.length} failed` : "")); loadRenames();
+  toast(`Renamed ${r.renamed} file(s)` + (r.errors.length ? `, ${r.errors.length} failed` : "") + (r.plex ? `. ${r.plex}` : "")); loadRenames();
 }));
 $("#dismiss-btn").addEventListener("click", () => run(async () => { await api("/api/renames/dismiss", { method: "POST", body: { ids: [...rsel] } }); loadRenames(); }));
 

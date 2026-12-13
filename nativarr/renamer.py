@@ -126,7 +126,7 @@ def _inside(path: str, root: str) -> bool:
 
 def apply(ids: list[int]) -> dict[str, Any]:
     done, errors = 0, []
-    sections_touched: set[str] = set()
+    changed: list[tuple[str, str]] = []
     s = config.load()
     for rid in ids:
         r = db.one("SELECT * FROM renames WHERE id=?", (rid,))
@@ -154,9 +154,7 @@ def apply(ids: list[int]) -> dict[str, Any]:
             db.execute("UPDATE renames SET status='applied', moves=?, applied_at=? WHERE id=?",
                        (json.dumps(moves), db.now(), rid))
             done += 1
-            lib = next((lb for lb in s.libraries if lb.path == f["library"]), None)
-            if lib and lib.plex_section:
-                sections_touched.add(lib.plex_section)
+            changed.append((old, new))
         except OSError as e:
             for src, dst in reversed(moves):  # put back anything already moved
                 try:
@@ -165,10 +163,21 @@ def apply(ids: list[int]) -> dict[str, Any]:
                     pass
             errors.append(f"{os.path.basename(old)}: {e}")
             db.execute("UPDATE renames SET status='error', note=? WHERE id=?", (str(e), rid))
-    if done and s.refresh_plex_after_changes and plex.configured(s):
-        for key in sections_touched:
-            plex.refresh(key)
-    return {"renamed": done, "errors": errors}
+    plex_note = tell_plex(changed, s)
+    return {"renamed": done, "errors": errors, "plex": plex_note}
+
+
+def tell_plex(changed: list[tuple[str, str]], s) -> str:
+    """Have Plex rescan just the folders that changed. Works without linking libraries to Plex."""
+    if not changed or not s.refresh_plex_after_changes or not plex.configured(s):
+        return ""
+    try:
+        folders = plex.refresh_folders(changed)
+    except plex.PlexError as e:
+        return f"Couldn't tell Plex: {e}. Scan the library in Plex instead."
+    if not folders:
+        return "Plex doesn't list these files (check the path mapping in Settings), so scan the library in Plex."
+    return f"Plex is rescanning {folders} folder{'s' if folders != 1 else ''}."
 
 
 def undo(rid: int) -> dict[str, Any]:
@@ -184,7 +193,7 @@ def undo(rid: int) -> dict[str, Any]:
             _remove_empty_dirs(os.path.dirname(r["new_path"]), f["library"])
             db.execute("UPDATE files SET path=? WHERE id=?", (r["old_path"], f["id"]))
         db.execute("UPDATE renames SET status='undone' WHERE id=?", (rid,))
-        return {"ok": True}
+        return {"ok": True, "plex": tell_plex([(r["new_path"], r["old_path"])], config.load())}
     except OSError as e:
         return {"ok": False, "error": str(e)}
 

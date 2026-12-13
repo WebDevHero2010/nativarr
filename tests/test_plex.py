@@ -164,3 +164,18 @@ def test_after_change_renamed_file_rescans_folder(env, monkeypatch):
     plex.after_change("/media/Movies/br2049.mkv", "/media/Movies/br2049.mp4", None, said.append)
     assert _wait_for(said)[0] == "Plex was asked to rescan the folder"
     assert REFRESHED == [("1", "/volume1/video/Movies")] and ANALYZED == []
+
+
+def test_renames_rescan_old_and_new_folders_without_linking(env, monkeypatch):
+    use_fake_plex(monkeypatch)
+    config.save(config.Settings(plex_url="http://plex:32400", plex_token="secret",
+                                libraries=[config.Library(path="/media/Movies", type="movies")],  # not linked
+                                path_mappings=[config.PathMapping(plex="/volume1/video", local="/media")]))
+    plex.clear_cache()
+    REFRESHED.clear()
+    new = "/media/Movies/Blade Runner 2049 (2017)/Blade Runner 2049 (2017).mkv"
+    assert plex.refresh_folders([("/media/Movies/br2049.mkv", new)]) == 2
+    assert sorted(REFRESHED) == [("1", "/volume1/video/Movies"),
+                                 ("1", "/volume1/video/Movies/Blade Runner 2049 (2017)")]
+    # A file Plex doesn't list yet still finds its Plex library through the other files in that folder.
+    assert plex.section_for("/media/Movies/Something New (2024)/Something New (2024).mkv") == "1"

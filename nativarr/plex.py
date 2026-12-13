@@ -120,6 +120,41 @@ def item_for(path: str) -> dict[str, Any] | None:
     return meta
 
 
+def section_for(path: str) -> str | None:
+    """The Plex library that holds a local file or folder: from the file itself, or else from any file Plex
+    lists in the same Nativarr library folder (so it works without "Import from Plex")."""
+    meta = item_for(path) if os.path.splitext(path)[1] else None
+    if meta and meta.get("section"):
+        return str(meta["section"])
+    s = config.load()
+    lib = next((lb.path.rstrip("/") for lb in s.libraries if path.startswith(lb.path.rstrip("/") + "/")), None)
+    if lib:
+        linked = next((lb.plex_section for lb in s.libraries if lb.path.rstrip("/") == lib and lb.plex_section), None)
+        if linked:
+            return str(linked)
+        for p, m in metadata_by_path().items():
+            if p.startswith(lib + "/") and m.get("section"):
+                return str(m["section"])
+    return None
+
+
+def refresh_folders(changes: list[tuple[str, str]]) -> int:
+    """After files moved (renames, undo): have Plex rescan the old and new folders only. Returns how many
+    folders Plex was asked to scan."""
+    asked: set[tuple[str, str]] = set()
+    for old, new in changes:
+        section = section_for(old) or section_for(new)
+        if not section:
+            log.warning("Plex doesn't list %s, so it wasn't told about the rename", old)
+            continue
+        for folder in {os.path.dirname(old), os.path.dirname(new)}:
+            target = (section, os.path.dirname(map_to_plex(os.path.join(folder, "x"))))
+            if target not in asked:
+                asked.add(target)
+                refresh(*target)
+    return len(asked)
+
+
 def reanalyze_path(path: str) -> bool:
     """Re-analyze the Plex item for a local file. Returns False if Plex doesn't list the file."""
     key = (item_for(path) or {}).get("rating_key")
