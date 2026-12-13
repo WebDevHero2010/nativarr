@@ -337,6 +337,17 @@ def new_files_check_now():
     return {"ok": True}
 
 
+@app.get("/api/plex/activity")
+def plex_activity():
+    """What the Plex server is busy with: scans, intro/credits detection, analysis, thumbnails..."""
+    if not plex.configured():
+        return {"configured": False, "activities": []}
+    try:
+        return {"configured": True, "activities": plex.activities()}
+    except plex.PlexError as e:
+        return {"configured": True, "activities": [], "error": str(e)}
+
+
 @app.get("/api/alerts/transcodes")
 def transcode_alerts():
     return {"items": playback.recent_transcodes(), "days": playback.ALERT_DAYS}
@@ -531,8 +542,23 @@ def rename_preview():
 
 
 @app.get("/api/renames")
-def rename_list(status: str = "pending"):
-    return db.rows("SELECT * FROM renames WHERE status=? ORDER BY old_path LIMIT 2000", (status,))
+def rename_list(status: str = "pending", q: str = ""):
+    order = "applied_at DESC, old_path" if status == "applied" else "old_path"
+    if q:
+        like = f"%{q}%"
+        return db.rows(f"SELECT * FROM renames WHERE status=? AND (old_path LIKE ? OR new_path LIKE ?) "
+                       f"ORDER BY {order} LIMIT 5000", (status, like, like))
+    return db.rows(f"SELECT * FROM renames WHERE status=? ORDER BY {order} LIMIT 5000", (status,))
+
+
+@app.get("/api/renames/counts")
+def rename_counts():
+    return {r["status"]: r["n"] for r in db.rows("SELECT status, COUNT(*) n FROM renames GROUP BY status")}
+
+
+@app.post("/api/renames/undo")
+def rename_undo_many(data: dict = Body(...)):
+    return renamer.undo_many([int(i) for i in data.get("ids", [])][:5000])
 
 
 @app.post("/api/renames/apply")

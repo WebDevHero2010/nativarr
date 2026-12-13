@@ -180,7 +180,20 @@ def tell_plex(changed: list[tuple[str, str]], s) -> str:
     return f"Plex is rescanning {folders} folder{'s' if folders != 1 else ''}."
 
 
-def undo(rid: int) -> dict[str, Any]:
+def undo_many(ids: list[int]) -> dict[str, Any]:
+    """Undo several renames, then tell Plex once about every folder involved."""
+    undone, errors, changed = 0, [], []
+    for rid in ids:
+        r = undo(rid, tell=False)
+        if r["ok"]:
+            undone += 1
+            changed.append((r["new_path"], r["old_path"]))
+        else:
+            errors.append(r["error"])
+    return {"undone": undone, "errors": errors, "plex": tell_plex(changed, config.load())}
+
+
+def undo(rid: int, tell: bool = True) -> dict[str, Any]:
     r = db.one("SELECT * FROM renames WHERE id=?", (rid,))
     if not r or r["status"] != "applied":
         return {"ok": False, "error": "Nothing to undo"}
@@ -193,9 +206,12 @@ def undo(rid: int) -> dict[str, Any]:
             _remove_empty_dirs(os.path.dirname(r["new_path"]), f["library"])
             db.execute("UPDATE files SET path=? WHERE id=?", (r["old_path"], f["id"]))
         db.execute("UPDATE renames SET status='undone' WHERE id=?", (rid,))
-        return {"ok": True, "plex": tell_plex([(r["new_path"], r["old_path"])], config.load())}
+        result = {"ok": True, "new_path": r["new_path"], "old_path": r["old_path"]}
+        if tell:
+            result["plex"] = tell_plex([(r["new_path"], r["old_path"])], config.load())
+        return result
     except OSError as e:
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": f"{os.path.basename(r['new_path'])}: {e}"}
 
 
 def dismiss(ids: list[int]) -> None:

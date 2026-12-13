@@ -146,6 +146,7 @@ async function pollStatus() {
     const alertBadge = $("#alert-badge");
     alertBadge.textContent = s.transcode_alerts || ""; alertBadge.classList.toggle("hidden", !s.transcode_alerts);
     if (current === "overview" && s.transcode_alerts !== loadAlerts.count) loadAlerts();
+    if (current === "overview" && plexOn && Date.now() - (loadPlexActivity.at || 0) > 5000) loadPlexActivity();
     $("#profile-name").textContent = s.profile;
     $("#version").textContent = "Nativarr " + s.version;
     const u = s.update || {}, badge = $("#ver-badge");
@@ -237,6 +238,18 @@ $("#scan-done-close").addEventListener("click", () => { const b = $("#scan-done"
 
 // ------------------------------------------------------------------ overview
 let plexChecked = false;
+async function loadPlexActivity() {
+  loadPlexActivity.at = Date.now();
+  const d = await api("/api/plex/activity");
+  $("#plex-activity").classList.toggle("hidden", !d.configured);
+  if (!d.configured) return;
+  const list = d.activities;
+  $("#pact-note").textContent = d.error ? "" : list.length ? `${list.length} running · updates every few seconds` : "";
+  $("#pact-list").innerHTML = d.error ? `<p class="muted">Couldn't ask Plex: ${esc(d.error)}</p>`
+    : !list.length ? `<p class="muted">Plex is idle: no scans, intro or credits detection, or analysis running right now.</p>`
+    : list.map((a) => `<div class="pact"><b>${esc(a.name)}</b><span class="bar"><div style="width:${a.progress}%"></div></span><span class="num">${a.progress}%</span>
+        ${a.subtitle || (a.title && a.title !== a.name) ? `<div class="sub">${esc(a.subtitle || a.title)}</div>` : ""}</div>`).join("");
+}
 async function loadAlerts() {
   const d = await api("/api/alerts/transcodes");
   const items = d.items;
@@ -275,6 +288,7 @@ async function loadAlerts() {
 }
 async function loadOverview() {
   loadAlerts();
+  if (plexOn) loadPlexActivity();
   if (!plexChecked) { plexChecked = true; checkPlexWarning(false); }
   const d = await api("/api/summary");
   const st = d.by_status;
@@ -487,37 +501,77 @@ async function showDetail(id) {
 
 // ------------------------------------------------------------------ rename
 const rsel = new Set();
+let rStatus = "pending", rRows = [];
+const R_HELP = {
+  pending: "Suggested names you haven't approved yet. Select the ones you want and click Rename selected.",
+  applied: "Files Nativarr renamed, newest first. Select any to put the old names back.",
+  conflict: "Another file already has the suggested name, so these were left alone.",
+  unmatched: "Neither Plex nor the file name gave a confident match. Fix these in Plex (Match…), then Find files to rename again.",
+  error: "Renames that failed. The note says why.",
+};
+async function loadRenameCounts() {
+  const c = await api("/api/renames/counts");
+  $$("#r-tabs button").forEach((b) => { $(".cnt", b).textContent = num(c[b.dataset.rs] || 0); });
+}
 async function loadRenames() {
-  const status = $("#r-status").value;
-  const rows = await api("/api/renames?status=" + status);
+  const status = rStatus;
+  loadRenameCounts();
+  rRows = await api(`/api/renames?status=${status}&q=${encodeURIComponent($("#r-q").value)}`);
   rsel.clear();
-  const canPick = status === "pending" || status === "conflict" || status === "unmatched";
-  $("#rename-table tbody").innerHTML = rows.map((r) => `<tr>
+  const canPick = status !== "error";
+  $("#r-help").textContent = R_HELP[status];
+  $("#r-col-a").textContent = status === "applied" ? "Old name" : "Current";
+  $("#r-col-b").textContent = status === "applied" ? "Renamed to" : "New name";
+  $("#rename-table tbody").innerHTML = rRows.map((r) => `<tr>
     <td>${canPick ? `<input type="checkbox" class="rs" value="${r.id}">` : ""}</td>
     <td class="name"><div class="f">${esc(r.old_path.split("/").pop())}</div><div class="d">${esc(r.old_path.split("/").slice(0, -1).join("/"))}</div></td>
     <td class="name">${r.new_path ? `<div class="f">${esc(r.new_path.split("/").pop())}</div><div class="d">${esc(r.new_path.split("/").slice(0, -1).join("/"))}</div>` : ""}${r.note ? `<div class="issues-mini">${esc(r.note)}</div>` : ""}</td>
-    <td>${r.source === "plex" ? "Plex" : r.source === "filename" ? "File name" : ""}</td>
+    <td>${r.source === "plex" ? "Plex" : r.source === "filename" ? "File name" : ""}${status === "applied" && r.applied_at ? `<div class="muted" style="font-size:12px">${ago(r.applied_at)}</div>` : ""}</td>
     <td>${status === "applied" ? `<button class="small undo" data-id="${r.id}">Undo</button>` : ""}</td></tr>`).join("")
-    || `<tr><td colspan="5" class="muted">Nothing here. Click “Find files to rename” to check your library.</td></tr>`;
+    || `<tr><td colspan="5" class="muted">${$("#r-q").value ? "Nothing matches that search." : status === "pending" ? "Nothing here. Click “Find files to rename” to check your library." : "Nothing here."}</td></tr>`;
   $$("#rename-table .rs").forEach((c) => c.addEventListener("change", () => { c.checked ? rsel.add(+c.value) : rsel.delete(+c.value); updRsel(); }));
   $$("#rename-table .undo").forEach((b) => b.addEventListener("click", () => run(async () => {
-    const r = await api(`/api/renames/${b.dataset.id}/undo`, { method: "POST" });
-    toast(r.ok ? "Rename undone" : r.error); loadRenames();
+    const r = await api("/api/renames/undo", { method: "POST", body: { ids: [+b.dataset.id] } });
+    toast(r.undone ? "Rename undone" + (r.plex ? `. ${r.plex}` : "") : r.errors[0]); loadRenames();
   })));
-  $("#rsel-all").checked = false; updRsel();
+  $("#rsel-all").checked = false;
+  $("#rsel-all").disabled = !canPick;
   $("#apply-btn").classList.toggle("hidden", status !== "pending");
+  $("#undo-btn").classList.toggle("hidden", status !== "applied");
+  $("#dismiss-btn").classList.toggle("hidden", status === "applied" || status === "error");
+  updRsel();
 }
-function updRsel() { $("#apply-btn").disabled = !rsel.size; $("#dismiss-btn").disabled = !rsel.size; }
+$$("#r-tabs button").forEach((b) => b.addEventListener("click", () => run(async () => {
+  $$("#r-tabs button").forEach((x) => x.classList.toggle("active", x === b));
+  rStatus = b.dataset.rs; await loadRenames();
+})));
+let rqTimer;
+$("#r-q").addEventListener("input", () => { clearTimeout(rqTimer); rqTimer = setTimeout(() => run(loadRenames), 300); });
+$("#undo-btn").addEventListener("click", () => run(async () => {
+  const ids = [...rsel];
+  if (!confirm(`Put the old names back on ${ids.length} file(s)? Subtitles and other files that moved with them go back too.`)) return;
+  $("#undo-btn").disabled = true; $("#undo-btn").textContent = "Undoing…";
+  const r = await api("/api/renames/undo", { method: "POST", body: { ids } });
+  toast(`Undid ${r.undone} rename(s)` + (r.errors.length ? `, ${r.errors.length} failed: ${r.errors[0]}` : "") + (r.plex ? `. ${r.plex}` : ""));
+  loadRenames();
+}));
+function updRsel() {
+  const n = rsel.size;
+  $("#apply-btn").disabled = !n; $("#dismiss-btn").disabled = !n; $("#undo-btn").disabled = !n;
+  $("#apply-btn").textContent = n ? `Rename selected (${num(n)})` : "Rename selected";
+  $("#undo-btn").textContent = n ? `Undo selected (${num(n)})` : "Undo selected";
+  $("#dismiss-btn").textContent = n ? `Ignore selected (${num(n)})` : "Ignore selected";
+  $("#r-selcount").textContent = rRows.length ? `${num(n)} of ${num(rRows.length)} selected` : "";
+}
 $("#rsel-all").addEventListener("change", (e) => { $$("#rename-table .rs").forEach((c) => { c.checked = e.target.checked; c.checked ? rsel.add(+c.value) : rsel.delete(+c.value); }); updRsel(); });
-$("#r-status").addEventListener("change", loadRenames);
 $("#preview-btn").addEventListener("click", () => run(async () => {
   $("#rename-msg").textContent = "Checking names…";
   const c = await api("/api/renames/preview", { method: "POST" });
   $("#rename-msg").textContent = `${c.pending} to rename · ${c.conflict} conflicts · ${c.unmatched} couldn't be matched · ${c.already_ok} already named correctly` + (c.plex_error ? ` · Plex: ${c.plex_error} (used file names instead)` : "");
-  $("#r-status").value = "pending"; loadRenames();
+  rStatus = "pending"; $$("#r-tabs button").forEach((x) => x.classList.toggle("active", x.dataset.rs === "pending")); loadRenames();
 }));
 $("#apply-btn").addEventListener("click", () => run(async () => {
-  if (!confirm(`Rename ${rsel.size} file(s)? You can undo each one afterwards.`)) return;
+  if (!confirm(`Rename ${rsel.size} file(s)? They'll appear under Renamed, where you can undo any of them.`)) return;
   const r = await api("/api/renames/apply", { method: "POST", body: { ids: [...rsel] } });
   toast(`Renamed ${r.renamed} file(s)` + (r.errors.length ? `, ${r.errors.length} failed` : "") + (r.plex ? `. ${r.plex}` : "")); loadRenames();
 }));

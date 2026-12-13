@@ -358,7 +358,7 @@ async def capture(ids: dict) -> None:
         await page.keyboard.press("Escape")
         await page.set_viewport_size({"width": 1280, "height": 800})
         await tab("rename")
-        await page.select_option("#r-status", "pending")
+        await page.click("#rsel-all")
         await page.wait_for_timeout(800)
         await shot("rename")
         await tab("convert")

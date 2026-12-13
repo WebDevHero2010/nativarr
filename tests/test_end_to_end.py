@@ -227,3 +227,22 @@ def test_quality_check_reports_score(env):
     converter.process(db.one("SELECT * FROM jobs"), config.load())
     job = db.one("SELECT * FROM jobs")
     assert job["status"] == "done" and job["quality"], job
+
+
+def test_bulk_undo_and_counts(env):
+    from fastapi.testclient import TestClient
+    from nativarr import db, main, renamer, scanner
+    movies, _ = setup_library(env, {"Inception.2010.1080p/inception.mkv": {},
+                                    "Arrival.2016.2160p/arrival.mkv": {}})
+    scanner.run_scan()
+    renamer.build_preview()
+    ids = [r["id"] for r in db.rows("SELECT id FROM renames WHERE status='pending'")]
+    assert len(ids) == 2 and renamer.apply(ids)["renamed"] == 2
+    c = TestClient(main.app)
+    assert c.get("/api/renames/counts").json() == {"applied": 2}
+    assert len(c.get("/api/renames?status=applied&q=Arrival").json()) == 1
+    r = c.post("/api/renames/undo", json={"ids": ids}).json()
+    assert r["undone"] == 2 and not r["errors"]
+    assert (movies / "Inception.2010.1080p" / "inception.mkv").exists()
+    assert (movies / "Arrival.2016.2160p" / "arrival.mkv").exists()
+    assert c.get("/api/renames/counts").json() == {"undone": 2}

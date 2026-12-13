@@ -81,6 +81,42 @@ def sections(s: config.Settings | None = None) -> list[dict[str, Any]]:
     return out
 
 
+ACTIVITY_NAMES = {
+    "library.update.section": "Library scan",
+    "library.update.item.metadata": "Metadata refresh",
+    "library.refresh.items": "Metadata refresh",
+    "media.generate.intros": "Intro detection",
+    "media.generate.credits": "Credits detection",
+    "media.generate.voice.activity": "Voice activity detection",
+    "media.generate.bif": "Preview thumbnails",
+    "media.generate.chapter.thumbs": "Chapter images",
+    "media.generate.loudness": "Loudness analysis",
+    "media.generate.music.analysis": "Sonic analysis",
+    "media.analyze": "Media analysis",
+    "library.optimize": "Database optimization",
+    "library.clean.bundles": "Cleaning bundles",
+    "butler.backgroundprocessing": "Scheduled maintenance",
+    "provider.subscriptions.process": "Downloading",
+}
+
+
+def activity_name(kind: str, title: str = "") -> str:
+    """A plain name for a Plex activity; Plex's own title for kinds Nativarr doesn't know."""
+    return ACTIVITY_NAMES.get(kind) or title or kind.replace(".", " ").capitalize()
+
+
+def activities(s: config.Settings | None = None) -> list[dict[str, Any]]:
+    """Plex's background tasks right now (what its Activity menu shows), with progress."""
+    out = []
+    for a in _get("/activities", s, timeout=10).get("Activity", []):
+        kind = a.get("type") or ""
+        out.append({"id": a.get("uuid"), "type": kind, "name": activity_name(kind, a.get("title") or ""),
+                    "title": a.get("title") or "", "subtitle": a.get("subtitle") or "",
+                    "progress": max(0, min(100, int(a.get("progress") or 0))),
+                    "section": (a.get("Context") or {}).get("librarySectionID")})
+    return out
+
+
 def active_streams(s: config.Settings | None = None) -> int:
     try:
         return int(_get("/status/sessions", s).get("size", 0))

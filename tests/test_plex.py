@@ -42,6 +42,11 @@ def handler(request: httpx.Request) -> httpx.Response:
     if p == "/library/metadata/101/analyze" and request.method == "PUT":
         ANALYZED.append("101")
         return httpx.Response(200)
+    if p == "/activities":
+        return httpx.Response(200, json={"MediaContainer": {"size": 2, "Activity": [
+            {"uuid": "a1", "type": "media.generate.credits", "title": "Detecting Credits",
+             "subtitle": "Barakamon S01 E01", "progress": 42, "Context": {"librarySectionID": "2"}},
+            {"uuid": "a2", "type": "something.new", "title": "Doing a new thing", "progress": 150}]}})
     if p.startswith("/library/sections/") and p.endswith("/refresh"):
         REFRESHED.append((p.split("/")[3], q.get("path", "")))
         return httpx.Response(200)
@@ -179,3 +184,11 @@ def test_renames_rescan_old_and_new_folders_without_linking(env, monkeypatch):
                                  ("1", "/volume1/video/Movies/Blade Runner 2049 (2017)")]
     # A file Plex doesn't list yet still finds its Plex library through the other files in that folder.
     assert plex.section_for("/media/Movies/Something New (2024)/Something New (2024).mkv") == "1"
+
+
+def test_plex_activity(env, monkeypatch):
+    use_fake_plex(monkeypatch)
+    acts = plex.activities()
+    assert acts[0]["name"] == "Credits detection" and acts[0]["subtitle"] == "Barakamon S01 E01"
+    assert acts[0]["progress"] == 42 and acts[0]["section"] == "2"
+    assert acts[1]["name"] == "Doing a new thing" and acts[1]["progress"] == 100   # unknown kinds keep Plex's title

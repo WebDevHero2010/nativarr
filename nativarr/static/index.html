@@ -54,6 +54,10 @@
       <p class="muted small-note">You can leave this page or close the browser. The scan keeps running on the NAS, and results appear as files are checked.</p>
     </div>
     <div id="plex-warning" class="card warn-card hidden"></div>
+    <div id="plex-activity" class="card hidden">
+      <div class="card-head"><h3>Plex server activity</h3><span class="muted" id="pact-note"></span></div>
+      <div id="pact-list"></div>
+    </div>
     <div id="alerts-card" class="card alerts-card hidden">
       <div class="card-head"><h3>Recently transcoded</h3><span class="muted" id="alerts-note"></span></div>
       <div id="alerts-list"></div>
@@ -132,20 +136,26 @@
     </div>
     <div class="row">
       <button id="preview-btn" class="primary">Find files to rename</button>
-      <select id="r-status">
-        <option value="pending">Ready to rename</option>
-        <option value="conflict">Conflicts</option>
-        <option value="unmatched">Couldn't match</option>
-        <option value="applied">Renamed (undo)</option>
-        <option value="error">Errors</option>
-      </select>
-      <button id="apply-btn" disabled>Rename selected</button>
+      <span id="rename-msg" class="muted"></span>
+    </div>
+    <div class="seg" id="r-tabs">
+      <button data-rs="pending" class="active">Ready to rename <span class="cnt"></span></button>
+      <button data-rs="applied">Renamed <span class="cnt"></span></button>
+      <button data-rs="conflict">Conflicts <span class="cnt"></span></button>
+      <button data-rs="unmatched">Couldn't match <span class="cnt"></span></button>
+      <button data-rs="error">Errors <span class="cnt"></span></button>
+    </div>
+    <p class="muted" id="r-help"></p>
+    <div class="row">
+      <input id="r-q" type="search" placeholder="Search names">
+      <span id="r-selcount" class="muted"></span>
+      <button id="apply-btn" class="primary" disabled>Rename selected</button>
+      <button id="undo-btn" class="primary hidden" disabled>Undo selected</button>
       <button id="dismiss-btn" disabled>Ignore selected</button>
     </div>
-    <p id="rename-msg" class="muted"></p>
     <div class="table-wrap">
       <table id="rename-table">
-        <thead><tr><th><input type="checkbox" id="rsel-all"></th><th>Current</th><th>New name</th><th>From</th><th></th></tr></thead>
+        <thead><tr><th><input type="checkbox" id="rsel-all"></th><th id="r-col-a">Current</th><th id="r-col-b">New name</th><th>From</th><th></th></tr></thead>
         <tbody></tbody>
       </table>
     </div>

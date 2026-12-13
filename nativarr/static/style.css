@@ -166,3 +166,14 @@ button.danger:hover:not(:disabled) { border-color: var(--bad); background: #f851
 .alert .why { font-size: 12px; margin-top: 4px; }
 .alert .acts { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
 .alert.fixed .t::after { content: " ✓"; color: var(--ok); }
+
+/* segmented tabs (Rename) */
+.seg { display: flex; flex-wrap: wrap; gap: 4px; margin: 12px 0 4px; border-bottom: 1px solid var(--border); }
+.seg button { background: none; border: 0; border-bottom: 2px solid transparent; border-radius: 0; padding: 8px 12px; color: var(--muted); }
+.seg button.active { color: var(--text); border-bottom-color: var(--accent); }
+.seg .cnt { display: inline-block; min-width: 20px; padding: 0 6px; margin-left: 4px; border-radius: 99px; background: var(--panel2); font-size: 12px; color: var(--muted); }
+.seg button.active .cnt { color: var(--text); }
+/* Plex activity */
+.pact { display: grid; grid-template-columns: 180px 1fr 56px; gap: 4px 12px; align-items: center; padding: 6px 0; border-top: 1px solid var(--border); }
+.pact:first-child { border-top: 0; }
+.pact .sub { font-size: 12px; color: var(--muted); grid-column: 2 / 4; margin-top: -2px; }
