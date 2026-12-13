@@ -270,25 +270,32 @@ def repair_commands(src: str, dst: str, info: dict, level: float | None = None) 
     return [cmd + ["-progress", "pipe:1", "-nostats", dst]]
 
 
-def enqueue(file_ids: list[int], kind: str = "convert") -> int:
+def enqueue(file_ids: list[int], kind: str = "convert", origin: str | None = None) -> int:
     """kind: convert (shrink to HEVC), repair (rebuild headers), or fix (whatever makes the file direct play:
     a lossless level fix, a convert, or a re-encode that needn't be smaller)."""
     added = 0
     wanted = kind
     for fid in file_ids:
-        f = db.one("SELECT id, path, size, savings, analysis FROM files WHERE id=?", (fid,))
+        f = db.one("SELECT id, path, size, savings, analysis, action FROM files WHERE id=?", (fid,))
         if not f:
             continue
         kind = wanted
-        if wanted == "fix":
+        if wanted == "auto":  # "Do what's needed": the job the Library's Needs column suggests
+            kind = {"fix_level": "fix", "reencode": "fix", "convert": "convert"}.get(f["action"] or "", "")
+            if not kind:
+                continue
+            wanted_here = kind
+        else:
+            wanted_here = wanted
+        if wanted_here == "fix":
             plan = (db.loads(f["analysis"]) or {}).get("fix") or {}
             kind = {"relabel": "repair", "reencode": "fix"}.get(plan.get("action"), "convert" if f["savings"] else "")
             if not kind:
                 continue
         if db.one("SELECT id FROM jobs WHERE file_id=? AND status IN ('queued','running')", (fid,)):
             continue
-        db.execute("INSERT INTO jobs (file_id, path, status, old_size, created_at, kind) VALUES (?,?, 'queued', ?, ?, ?)",
-                   (fid, f["path"], f["size"], db.now(), kind))
+        db.execute("INSERT INTO jobs (file_id, path, status, old_size, created_at, kind, origin) "
+                   "VALUES (?,?, 'queued', ?, ?, ?, ?)", (fid, f["path"], f["size"], db.now(), kind, origin))
         added += 1
     _wake.set()
     return added
@@ -541,6 +548,21 @@ def finalize(job: dict[str, Any], src: str, info: dict, produced: str, s: config
     if not repair and not fix and new_size > old_size * (1 - s.min_savings_percent / 100):
         _cleanup(produced)
         return skip_too_big(job, old_size, new_size, s, finish)
+
+    if not repair and s.quality_check != "off":
+        from . import quality
+        db.execute("UPDATE jobs SET message=? WHERE id=?", ("Checking picture quality", jid))
+        q = quality.compare(FFMPEG, src, produced, info)
+        if q:
+            db.execute("UPDATE jobs SET quality=? WHERE id=?", (q["label"], jid))
+            if s.quality_check == "keep" and not quality.passes(q, s.quality_min):
+                _cleanup(produced)
+                if not fix:
+                    db.execute("UPDATE files SET no_convert=1, savings=0 WHERE id=?", (job["file_id"],))
+                    scanner.reanalyze_all()
+                worst = f"VMAF {q['worst']:.0f}" if q["method"] == "vmaf" else f"SSIM {q['worst']:.3f}"
+                return finish("skipped", f"Picture quality dropped too much ({worst} in the worst sample), "
+                                         "so the original was kept", new_size)
 
     try:
         final = replace_original(src, produced, s, staged=staged)

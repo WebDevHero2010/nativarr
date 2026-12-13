@@ -46,6 +46,7 @@ jobs:
           docker run --rm --entrypoint sh -v "$PWD/tests:/app/tests" nativarr:ci -c '
             set -e
             "$NATIVARR_FFMPEG" -hide_banner -encoders | grep -E "hevc_(nvenc|vaapi|qsv)|libx265"
+            echo "Quality check filters:"; "$NATIVARR_FFMPEG" -hide_banner -filters | grep -E " (libvmaf|ssim) " || true
             pip install -q pytest
             python -m pytest -q /app/tests'
 

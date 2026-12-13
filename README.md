@@ -4,17 +4,18 @@
 
 <p align="center">Make every file in your Plex library direct play on your devices, use less disk space, and keep names tidy.</p>
 
-<p align="center"><img src="docs/screenshots/overview.png" width="900" alt="Nativarr's Overview page: library totals, space that could be saved, and the findings that will cause transcoding"></p>
+<p align="center"><img src="docs/screenshots/overview.png" width="900" alt="Nativarr's Overview page: files Plex recently transcoded with one-click fixes, library totals, and the findings that cause transcoding"></p>
 
 ---
 
 Nativarr is a free, open-source, self-hosted app (MIT license) that runs in Docker on your NAS or any computer. It:
 
-- **Checks every movie and episode against your playback device** (NVIDIA Shield TV built in) and tells you which files will make Plex transcode, and why.
-- **Shrinks files to HEVC** in a background queue, using your GPU when there is one (Intel Quick Sync, AMD or NVIDIA), and only keeps the result if it's verified and actually smaller.
+- **Checks every movie and episode against your playback device** (NVIDIA Shield TV built in) and tells you which files will make Plex transcode, and why. The Library's **Needs** column says what each file needs (*Fix level*, *Re-encode*, *Convert*, *Needs a look*) with a one-click button, and **Do what's needed** handles a whole selection.
+- **Shrinks files to HEVC** in a background queue, using your GPU when there is one (Intel Quick Sync, AMD or NVIDIA), and only keeps the result if it's verified, actually smaller, and passes a **picture quality check** against the original.
 - **Fixes files that would transcode even though they don't need shrinking.** For HEVC files labeled with a higher level than the Shield supports (common with some encoders), **Fix playback** rewrites the label in seconds without re-encoding, when the video provably fits. Files with a real problem (AV1, 4:4:4 color, 12-bit) are re-encoded to plain HEVC, kept as long as they're at most 15% bigger.
 - **Finds and repairs files the Shield refuses to play.** A deep check reads the video's internal headers to catch problems the normal scan can't see. **Repair** rebuilds those headers in minutes without re-encoding, and **Make test clip** lets you try a fix on your TV first.
-- **Watches real playback.** Every 30 seconds it reads Plex's Now Playing list, flags any file Plex actually transcoded, and keeps a history of recent plays per player and user.
+- **Watches real playback.** Every 30 seconds it reads Plex's Now Playing list and keeps a history of recent plays per player and user. Anything Plex actually transcoded shows up under **Recently transcoded** on the Overview (with a badge on the tab), along with the reason and a Fix button, until it direct plays.
+- **Catches new downloads.** New files are checked within minutes, or right away when Sonarr or Radarr say they imported something. Turn on **Fix new files on their own** to have lossless fixes applied before you ever press Play.
 - **Renames files the Plex way**, using Plex's own match (or the file name if Plex isn't connected). You approve every rename, subtitles move with the video, and every rename can be undone.
 - **Can hand conversions to a faster PC.** A remote worker (a Windows app, or Docker on Linux) converts on that computer's graphics card and sends the result back. The NAS still checks every file before it replaces anything.
 - **Helps you deal with unreadable files** (usually interrupted downloads): it explains the problem in plain language and lets you ignore or delete them.
@@ -29,7 +30,7 @@ The screenshots use a demo library of invented titles with generated artwork.
 
 | | |
 |---|---|
-| **Library:** every file with its codecs, size, possible savings and status<br><img src="docs/screenshots/library.png" alt="Library page listing files with posters, codecs, sizes and direct play status"> | **File details:** media info, findings and the deep check<br><img src="docs/screenshots/details.png" alt="File details with a Blu-ray style 4K warning, deep check results and Repair and Make test clip buttons"> |
+| **Library:** what every file needs, why, and a button to do it<br><img src="docs/screenshots/library.png" alt="Library page filtered to files that need something: a mislabeled episode needing a level fix, AV1 and 10-bit H.264 files needing a re-encode, and files that would save space as HEVC"> | **File details:** media info, findings and the deep check<br><img src="docs/screenshots/details.png" alt="File details with a Blu-ray style 4K warning, deep check results and Repair and Make test clip buttons"> |
 | **Convert:** the queue, with before and after sizes<br><img src="docs/screenshots/convert.png" alt="Convert page showing a remote worker converting a movie at 42 percent, queued files and finished files with before and after sizes"> | **Playback:** how Plex really streamed each recent play<br><img src="docs/screenshots/playback.png" alt="Playback page listing recent plays with player, user and whether video and audio were direct played or transcoded"> |
 | **Rename:** Plex-style names, approved one by one<br><img src="docs/screenshots/rename.png" alt="Rename page with current and suggested names"> | **Settings:** libraries, Plex, converting and scanning<br><img src="docs/screenshots/settings.png" alt="Settings page with libraries, device, Plex connection and path mappings"> |
 
@@ -44,12 +45,12 @@ The screenshots use a demo library of invented titles with generated artwork.
 | Dolby Vision profile 7 | Info | Plays, but only as HDR10 |
 | No playable audio track | Transcode | Plex has to convert the audio |
 | Some audio tracks can't play | Warning or Info | A warning when it's the default track |
-| ASS/SSA styled subtitles | Warning | May be burned in, which forces a transcode |
+| ASS/SSA styled subtitles | OK | Plex on the Shield draws them itself (confirmed with subtitles on) |
 | Very high bitrate | Warning | May buffer, especially over Wi-Fi |
 | AVI or MPEG-TS container, older codecs, interlaced video | Info | Plays, but remuxing or converting is recommended |
 | H.264 and older codecs | Info | Space-saving candidate for HEVC (files that are already very efficiently compressed are left alone) |
 | Blu-ray style 4K stream (frame delimiters, repeated headers) *(deep check)* | Warning | In testing, 4K files like this didn't direct play on a Shield until repaired. Make a test clip first |
-| HEVC High tier *(deep check)* | Warning | Some players refuse it |
+| HEVC High tier *(deep check)* | Info | Direct plays on the Shield once the level is 5.1 or lower; some other players refuse it |
 | Stream headers stored in the file don't match the video *(deep check)* | Warning | Players that rely on the stored copy may fail to start; **Repair** rebuilds them |
 | Hidden Dolby Vision layers in a file labeled HDR10 *(deep check)* | Warning | Can break playback outside Dolby Vision mode |
 | Plex transcoded this file during real playback *(playback check)* | Transcode | Proof that the file or that player's settings need attention |
@@ -65,7 +66,8 @@ Device profiles are plain JSON. To add your own device, copy `nativarr/profiles/
 1. The file is encoded into the cache folder, capped below the original's bitrate so it can't come out bigger. Intel and AMD GPUs aim for the estimated size; NVIDIA and software encoding use the Quality setting within that cap. All audio, subtitle and chapter tracks are copied unchanged.
 2. The new file is checked: it must be readable, contain HEVC video, be the same length (within 1%), and keep every audio and subtitle track.
 3. It must be at least 20% smaller (adjustable). If not, the original is kept and Nativarr stops suggesting that file.
-4. Only then is the original replaced, atomically, in the same folder. Set a **backup folder** in Settings if you want to keep originals.
+4. **Quality check:** three short samples (from 20%, 50% and 80% of the way through) are compared with the original using VMAF, Netflix's measure of how different video looks to people, or SSIM when this ffmpeg build lacks VMAF. If the worst sample scores below the threshold (VMAF 85 by default; 93+ looks identical), the original is kept. The score is shown with each conversion. You can switch the check to report-only or off in Settings.
+5. Only then is the original replaced, atomically, in the same folder. Set a **backup folder** in Settings if you want to keep originals.
 
 Conversions run during the hours you choose (1–7 AM by default). The Convert page shows progress, speed and time left. A conversion freezes while someone is watching Plex, or when you click **Pause**, and carries on from the same point afterwards. If the container restarts, an unfinished conversion starts over.
 
@@ -125,6 +127,16 @@ Nativarr shows its version next to its name and changes it to **Update available
 4. Back on the project, click **Build**, then **Start**. The newest image is downloaded.
 
 **Build** alone reuses the image already on the NAS, which is why step 3 is needed. On other Docker hosts: `docker compose pull && docker compose up -d`.
+
+## New downloads
+
+Nativarr looks for new or changed files every 10 minutes (adjustable in **Settings → New downloads**). This light check only looks at new or changed files, and it skips any file that changed in the last 2 minutes, since it may still be copying. On a NAS whose disks go to sleep, set a long interval or 0 and let Sonarr and Radarr tell Nativarr instead:
+
+1. In Sonarr or Radarr, open **Settings → Connect → + → Webhook**.
+2. Tick **On Import** and **On Upgrade**, choose method **POST**, and enter the URL shown in Nativarr's settings: `http://<nas-ip>:8484/api/hooks/new-files`. If you set a Nativarr password, enter it as the username and password there too.
+3. Click **Test**. Nativarr answers, and each import afterwards triggers a check about 2 minutes later.
+
+**Fix new files on their own** decides what happens next: **Off** (just show what each file needs), **Lossless fixes only** (level fixes, which take seconds and change nothing else), or **Everything they need** (also re-encodes and conversions, which follow the conversion schedule). Automatic jobs are marked "automatic (new file)" on the Convert page.
 
 ## Hardware encoding
 
@@ -244,10 +256,12 @@ This project was called **Directarr** before version 0.3.0. To upgrade, change t
 ## Roadmap
 
 - More device profiles (Apple TV 4K, Roku, Fire TV, Chromecast with Google TV, phones and browsers), with a "works on all my devices" mode
-- Quick fixes without a full re-encode: add an AC3 track next to DTS/TrueHD, convert ASS/PGS subtitles to SRT, remux AVI to MKV
-- Remove unwanted audio and subtitle languages
+- Quick fixes without a full re-encode: add an AC3 track next to DTS/TrueHD, convert PGS subtitles to SRT for players that can't show them, remux AVI to MKV
 - Duplicate finder
-- Notifications (Discord, Apprise)
+- Remove unwanted audio and subtitle tracks without re-encoding
+- Worker hours and per-worker limits; a Mac worker using Apple's hardware encoder
+- Optional notifications outside the app (Discord, Apprise)
+- Stats page: space saved over time, fixes applied, transcodes avoided
 
 ## Contributing
 

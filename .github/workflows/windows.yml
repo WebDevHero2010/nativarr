@@ -35,6 +35,7 @@ jobs:
           if ($license) { Copy-Item $license.FullName ffmpeg\LICENSE.txt }
           .\ffmpeg\ffmpeg.exe -hide_banner -version | Select-Object -First 1
           .\ffmpeg\ffmpeg.exe -hide_banner -encoders | Select-String "hevc_(nvenc|amf|qsv)|libx265"
+          .\ffmpeg\ffmpeg.exe -hide_banner -filters | Select-String " (libvmaf|ssim) "
 
       - name: Install
         run: pip install -r packaging/windows/requirements.txt pytest

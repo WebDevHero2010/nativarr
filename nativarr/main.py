@@ -52,6 +52,8 @@ async def basic_auth(request: Request, call_next):
 @app.on_event("startup")
 def startup() -> None:
     db.init()
+    if db.one("SELECT id FROM files WHERE action IS NULL LIMIT 1"):  # first start of 0.7.0: fill in "Needs"
+        threading.Thread(target=scanner.reanalyze_all, daemon=True, name="needs").start()
     threading.Thread(target=converter.worker_loop, daemon=True, name="convert").start()
     threading.Thread(target=scanner.scheduler_loop, daemon=True, name="scheduler").start()
     threading.Thread(target=playback.loop, daemon=True, name="playback").start()
@@ -85,6 +87,7 @@ def status():
             "deep": headers.bulk, "playback": playback.state, "update": updates.state,
             "libraries": len(s.libraries), "plex": plex.configured(s),
             "workers_online": len(remote.online()),
+            "transcode_alerts": playback.open_alerts(), "new_files": scanner.newfiles,
             "profile": profiles.get(s.device_profile).get("name")}
 
 
@@ -103,22 +106,31 @@ def summary():
             key = i["message"].split("(")[0].strip()
             entry = issues.setdefault(key, {"message": key, "severity": i["severity"], "count": 0, "fix": i["fix"]})
             entry["count"] += 1
+    by_needs = {r["action"]: r["n"] for r in
+                db.rows("SELECT action, COUNT(*) n FROM files WHERE ignored=0 GROUP BY action")}
     saved = db.one("SELECT COALESCE(SUM(old_size - new_size),0) saved, COUNT(*) n FROM jobs WHERE status='done'") or {}
     return {"files": totals.get("n", 0), "size": totals.get("size", 0), "savings": totals.get("savings", 0),
-            "candidates": totals.get("candidates") or 0, "by_status": by_status,
+            "candidates": totals.get("candidates") or 0, "by_status": by_status, "by_needs": by_needs,
             "issues": sorted(issues.values(), key=lambda x: ({"transcode": 0, "warning": 1}.get(x["severity"], 2), -x["count"])),
             "saved": saved.get("saved", 0), "converted": saved.get("n", 0)}
 
 
 # ---------------------------------------------------------------- files
 
-SORTS = {"path": "path", "size": "size DESC", "savings": "savings DESC", "status": "status"}
+SORTS = {"path": "path", "size": "size DESC", "savings": "savings DESC", "status": "status",
+         "needs": "CASE action WHEN 'fix_level' THEN 0 WHEN 'reencode' THEN 1 WHEN 'convert' THEN 2 "
+                  "WHEN 'manual' THEN 3 WHEN 'check' THEN 4 ELSE 5 END, path"}
 
 
 @app.get("/api/files")
 def files(status: str = "", q: str = "", issue: str = "", candidates: bool = False, sort: str = "path",
-          limit: int = 100, offset: int = 0):
+          limit: int = 100, offset: int = 0, needs: str = ""):
     where, params = [], []
+    if needs == "any":  # everything that has something to do
+        where.append("action IN ('fix_level','reencode','convert','manual')")
+    elif needs:
+        where.append("action=?")
+        params.append(needs)
     if status == "ignored":
         where.append("ignored=1")
     else:
@@ -136,7 +148,9 @@ def files(status: str = "", q: str = "", issue: str = "", candidates: bool = Fal
         where.append("savings > 0")
     clause = ("WHERE " + " AND ".join(where)) if where else ""
     total = db.one(f"SELECT COUNT(*) n FROM files {clause}", params)["n"]
-    rows = db.rows(f"SELECT id, path, library, kind, size, status, savings, analysis, probe, probe_error, ignored FROM files "
+    rows = db.rows(f"SELECT id, path, library, kind, size, status, savings, analysis, probe, probe_error, ignored, "
+                   f"(SELECT status FROM jobs WHERE jobs.file_id=files.id AND jobs.status IN ('queued','running') "
+                   f"ORDER BY id DESC LIMIT 1) AS job FROM files "
                    f"{clause} ORDER BY {SORTS.get(sort, 'path')} LIMIT ? OFFSET ?", [*params, min(limit, 500), offset])
     items = []
     for r in rows:
@@ -154,8 +168,18 @@ def files(status: str = "", q: str = "", issue: str = "", candidates: bool = Fal
             "audio": ", ".join(sorted({probe.codec_name(a.get("codec")) for a in p.get("audio") or []})),
             "issues": a["issues"],
             "fix": (a.get("fix") or {}).get("action"),
+            "job": r["job"],
+            "needs": a.get("needs") or ({"kind": "unreadable", "label": "Unreadable", "detail": ""}
+                                        if r["probe_error"] else None),
         })
     return {"total": total, "items": items}
+
+
+@app.get("/api/files/needs")
+def needs_counts():
+    """How many files need each kind of action (for the Library filter)."""
+    return {r["action"] or "none": r["n"] for r in
+            db.rows("SELECT action, COUNT(*) n FROM files WHERE ignored=0 GROUP BY action")}
 
 
 @app.get("/api/files/{fid}")
@@ -289,6 +313,39 @@ def plex_match(refresh: bool = False):
         return {"configured": True, **plex.match_report(paths, refresh=refresh)}
     except plex.PlexError as e:
         return {"configured": True, "error": str(e)}
+
+
+@app.api_route("/api/hooks/new-files", methods=["GET", "POST"])
+async def new_files_hook(request: Request):
+    """For Sonarr/Radarr (Settings → Connect → Webhook, On Import and On Upgrade): check for new files soon.
+    The body isn't needed; Nativarr looks at the library folders itself, so no path mapping is involved."""
+    event = ""
+    try:
+        body = await request.json()
+        event = str(body.get("eventType") or "")
+    except Exception:
+        pass
+    if event == "Test":
+        return {"ok": True, "message": "Nativarr received the test"}
+    scanner.request_check(f"{event or 'hook'} from {request.headers.get('user-agent', 'a webhook').split('/')[0]}")
+    return {"ok": True}
+
+
+@app.post("/api/new-files/check")
+def new_files_check_now():
+    scanner.request_check("you")
+    return {"ok": True}
+
+
+@app.get("/api/alerts/transcodes")
+def transcode_alerts():
+    return {"items": playback.recent_transcodes(), "days": playback.ALERT_DAYS}
+
+
+@app.post("/api/alerts/transcodes/{fid}/dismiss")
+def dismiss_alert(fid: int):
+    playback.dismiss(fid)
+    return {"ok": True}
 
 
 @app.get("/api/playback")
@@ -507,7 +564,7 @@ def add_jobs(data: dict = Body(...)):
     ids = [int(i) for i in data.get("file_ids", [])]
     if data.get("all_candidates"):
         ids = [r["id"] for r in db.rows("SELECT id FROM files WHERE savings > 0 AND ignored=0 ORDER BY savings DESC")]
-    kind = data.get("kind") if data.get("kind") in ("repair", "fix") else "convert"
+    kind = data.get("kind") if data.get("kind") in ("repair", "fix", "auto") else "convert"
     return {"added": converter.enqueue(ids, kind)}
 
 

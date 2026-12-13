@@ -95,3 +95,34 @@ def test_next_movie_in_same_app_session_is_recorded(env, monkeypatch):
     assert playback.poll_once() == 1
     assert playback.poll_once() == 1
     assert db.one("SELECT COUNT(*) n FROM playback_events")["n"] == 2
+
+
+def test_recently_transcoded_alerts(env, monkeypatch):
+    import time
+    movies = setup(env, monkeypatch, [])
+    path = str(movies / "Azkaban (2004)" / "Azkaban (2004).mkv")
+    fid = db.one("SELECT id FROM files")["id"]
+    now = time.time()
+
+    playback.record(path, "SHIELD", "transcode", "copy", when=now - 600, title="Azkaban (2004)", user="Marcus")
+    alerts = playback.recent_transcodes()
+    assert [(a["title"], a["what"], a["state"]) for a in alerts] == [("Azkaban (2004)", "video", "open")]
+    assert playback.open_alerts() == 1
+    assert alerts[0]["needs"] is not None
+
+    # Fixed after the play: stays listed as "fixed" (play it to confirm), no longer counted in the badge.
+    db.execute("INSERT INTO jobs (file_id, path, status, kind, message, finished_at, created_at) "
+               "VALUES (?,?, 'done', 'repair', 'Level fixed to 5.1', ?, ?)", (fid, path, now - 300, now - 400))
+    assert playback.recent_transcodes()[0]["state"] == "fixed" and playback.open_alerts() == 0
+
+    # A later direct play clears it.
+    playback.record(path, "SHIELD", "direct play", "direct play", when=now - 60)
+    assert playback.recent_transcodes() == []
+
+    # A new transcode shows again; dismissing hides it until the next transcode.
+    playback.record(path, "SHIELD", "copy", "transcode", when=now - 30)
+    assert playback.recent_transcodes()[0]["what"] == "audio"
+    playback.dismiss(fid)
+    assert playback.recent_transcodes() == []
+    playback.record(path, "SHIELD", "transcode", "copy", when=now + 5)
+    assert len(playback.recent_transcodes()) == 1

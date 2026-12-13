@@ -186,8 +186,11 @@ def test_conversion_never_comes_out_bigger(env, tmp_path):
     src.parent.mkdir(parents=True)
     subprocess.run([FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=6",
                     "-vf", "noise=alls=40:allf=t", "-c:v", "libx264", "-b:v", "1500k", "-an", str(src)], check=True)
+    # Pure noise can't be squeezed without visible loss, so the quality check (tested separately) would
+    # rightly refuse this; here only the size cap is under test.
     config.save(config.Settings(libraries=[config.Library(path=str(movies))], min_file_size_mb=0, quality=10,
-                                encoder="libx265", schedule_enabled=False, min_savings_percent=0))
+                                encoder="libx265", schedule_enabled=False, min_savings_percent=0,
+                                quality_check="off"))
     scanner.run_scan()
     f = db.one("SELECT * FROM files")
     converter.enqueue([f["id"]])
@@ -196,3 +199,31 @@ def test_conversion_never_comes_out_bigger(env, tmp_path):
     job = db.one("SELECT * FROM jobs")
     assert job["status"] == "done", job
     assert job["new_size"] < job["old_size"]
+
+
+def test_quality_check_keeps_original_when_quality_drops(env):
+    from nativarr import config, converter, db, probe, scanner
+    movies, s = setup_library(env, {"Q (2020)/Q (2020).mkv": {"seconds": 3, "size": "640x360"}})
+    config.save(s.model_copy(update={"quality_check": "keep", "quality_min": 99}))  # impossible bar
+    scanner.run_scan()
+    f = db.one("SELECT * FROM files")
+    converter.enqueue([f["id"]])
+    converter.state["encoders_available"] = ["libx265"]
+    converter.process(db.one("SELECT * FROM jobs"), config.load())
+    job = db.one("SELECT * FROM jobs")
+    assert job["status"] == "skipped" and "quality" in job["message"], job
+    assert job["quality"].startswith(("SSIM", "VMAF"))
+    assert probe.probe(f["path"])["video"][0]["codec"] == "h264"           # original untouched
+    assert not [p for p in os.listdir(os.path.dirname(f["path"])) if p.startswith(".nativarr")]
+
+
+def test_quality_check_reports_score(env):
+    from nativarr import config, converter, db, scanner
+    movies, s = setup_library(env, {"R (2020)/R (2020).mkv": {"seconds": 3, "size": "640x360"}})
+    config.save(s.model_copy(update={"quality_check": "report", "quality_min": 99}))
+    scanner.run_scan()
+    converter.enqueue([db.one("SELECT id FROM files")["id"]])
+    converter.state["encoders_available"] = ["libx265"]
+    converter.process(db.one("SELECT * FROM jobs"), config.load())
+    job = db.one("SELECT * FROM jobs")
+    assert job["status"] == "done" and job["quality"], job

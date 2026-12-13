@@ -39,6 +39,10 @@ class Settings(BaseModel):
 
     # Scanning
     scan_interval_hours: int = 12
+    # New downloads: a light check that only looks at new or changed files (0 = off; the hook still works)
+    new_files_minutes: int = 10
+    # What to do on its own with new files: off, lossless (level fixes only), or all (also re-encodes/converts)
+    auto_fix_new: Literal["off", "lossless", "all"] = "off"
     scan_threads: int = 4  # files checked at once; mostly waiting on the disk, so more than the CPU count is fine
 
     # Space-saving candidates
@@ -53,6 +57,10 @@ class Settings(BaseModel):
     schedule_start: str = "01:00"
     schedule_end: str = "07:00"
     pause_when_streaming: bool = True
+    # Compare samples of each re-encode with the original: off, report (show the score), keep (keep the
+    # original when the worst sample scores below quality_min, on the VMAF scale; SSIM is matched to it)
+    quality_check: Literal["off", "report", "keep"] = "keep"
+    quality_min: int = 85
     # Remote workers (other computers that convert for this NAS)
     worker_token: str = ""  # created the first time the Workers page is opened
     nas_converts_with_workers: bool = False  # False: the NAS leaves conversions to workers while one is online

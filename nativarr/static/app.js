@@ -143,6 +143,9 @@ async function pollStatus() {
     $("#activity").innerHTML = (scanLabel ? `<span class="live"><span class="dot"></span>${esc(scanLabel)}</span>` : "")
       + (parts.length ? `<span class="muted">${scanLabel ? " · " : ""}${esc(parts.join(" · "))}</span>` : "");
     plexOn = !!s.plex;
+    const alertBadge = $("#alert-badge");
+    alertBadge.textContent = s.transcode_alerts || ""; alertBadge.classList.toggle("hidden", !s.transcode_alerts);
+    if (current === "overview" && s.transcode_alerts !== loadAlerts.count) loadAlerts();
     $("#profile-name").textContent = s.profile;
     $("#version").textContent = "Nativarr " + s.version;
     const u = s.update || {}, badge = $("#ver-badge");
@@ -234,7 +237,44 @@ $("#scan-done-close").addEventListener("click", () => { const b = $("#scan-done"
 
 // ------------------------------------------------------------------ overview
 let plexChecked = false;
+async function loadAlerts() {
+  const d = await api("/api/alerts/transcodes");
+  const items = d.items;
+  loadAlerts.count = items.filter((a) => a.state === "open").length;
+  $("#alerts-card").classList.toggle("hidden", !items.length);
+  $("#alerts-note").textContent = `last ${d.days} days`;
+  $("#alerts-list").innerHTML = items.map((a) => {
+    const n = a.needs || {};
+    const where = `${a.what === "video" ? "Video" : "Audio"} transcoded on ${esc(a.player || "a player")}${a.user ? " · " + esc(a.user) : ""} · ${ago(a.at)}`;
+    let why, acts = "";
+    if (a.state === "fixed") {
+      why = `<span style="color:var(--ok)">Fixed since: ${esc(a.fixed.message || "done")}.</span> <span class="muted">Play it again to confirm; it leaves this list once it direct plays.</span>`;
+    } else if (a.job) {
+      why = `<span class="nchip job">${a.job === "running" ? "Working on it…" : "Queued"}</span>`;
+    } else if (n.kind && n.kind !== "none" && n.kind !== "check" && !(n.kind === "manual" && /^Plex transcoded/.test(n.detail || ""))) {
+      why = `<span class="nchip ${n.kind}">${esc(n.label)}</span> <span class="muted">${esc(n.detail)}</span>`;
+      if (["fix_level", "reencode", "convert"].includes(n.kind)) acts += `<button class="small primary" data-afix="${a.file_id}" data-kind="${n.kind}">${NEED_BUTTON[n.kind]}</button>`;
+    } else {
+      why = `<span class="muted">${a.what === "audio" ? "The file's audio looks fine for this device, so check the player's audio output settings (or the receiver)." : "Nothing in the file explains it. Check the player's quality setting (Original / Maximum), or try Make test clip in the file's details."}</span>`;
+    }
+    acts += `<button class="small" data-aopen="${a.file_id}">Details</button><button class="small" data-adismiss="${a.file_id}" title="Hide until it transcodes again">Dismiss</button>`;
+    return `<div class="alert ${a.state}"><a href="#" class="poster" data-aopen="${a.file_id}">${posterImg(a.file_id)}</a>
+      <div><div class="t">${esc(a.title)}</div><div class="m">${where}</div><div class="why">${why}</div></div>
+      <div class="acts">${acts}</div></div>`;
+  }).join("");
+  $$("#alerts-list [data-aopen]").forEach((b) => b.addEventListener("click", (e) => { e.preventDefault(); showDetail(b.dataset.aopen); }));
+  $$("#alerts-list [data-adismiss]").forEach((b) => b.addEventListener("click", () => run(async () => {
+    await api(`/api/alerts/transcodes/${b.dataset.adismiss}/dismiss`, { method: "POST" }); loadAlerts(); pollStatus();
+  })));
+  $$("#alerts-list [data-afix]").forEach((b) => b.addEventListener("click", () => run(async () => {
+    b.disabled = true;
+    await api("/api/jobs", { method: "POST", body: { file_ids: [+b.dataset.afix], kind: "auto" } });
+    toast(b.dataset.kind === "fix_level" ? "Level fix queued: it takes seconds." : "Queued. Follow it on the Convert page.");
+    loadAlerts();
+  })));
+}
 async function loadOverview() {
+  loadAlerts();
   if (!plexChecked) { plexChecked = true; checkPlexWarning(false); }
   const d = await api("/api/summary");
   const st = d.by_status;
@@ -267,44 +307,73 @@ let page = 0, issueFilter = "";
 const PAGE = 100;
 const selected = new Map(); // id -> {savings, codec}
 async function loadFiles() {
-  const p = new URLSearchParams({ q: $("#f-q").value, status: $("#f-status").value, sort: $("#f-sort").value,
+  loadNeedsCounts();
+  const p = new URLSearchParams({ q: $("#f-q").value, needs: $("#f-needs").value, status: $("#f-status").value, sort: $("#f-sort").value,
     candidates: $("#f-cand").checked, issue: issueFilter, limit: PAGE, offset: page * PAGE });
   const d = await api("/api/files?" + p);
   $("#lib-count").textContent = `${d.total} file${d.total === 1 ? "" : "s"}` + (issueFilter ? ` with “${issueFilter}” (clear search to reset)` : "");
   $("#page").textContent = `Page ${page + 1} of ${Math.max(1, Math.ceil(d.total / PAGE))}`;
   $("#prev").disabled = page === 0; $("#next").disabled = (page + 1) * PAGE >= d.total;
   $("#file-table tbody").innerHTML = d.items.map((f) => {
-    const top = f.issues.filter((i) => i.category !== "space").slice(0, 2).map((i) => esc(i.message)).join(" · ");
+    const n = f.needs || { kind: "none", label: "Nothing", detail: "" };
     return `<tr>
-      <td><input type="checkbox" class="sel" value="${f.id}" data-savings="${f.savings || 0}" data-codec="${esc(f.codec || "")}" data-fix="${esc(f.fix || "")}" ${selected.has(f.id) ? "checked" : ""}></td>
+      <td><input type="checkbox" class="sel" value="${f.id}" data-savings="${f.savings || 0}" data-codec="${esc(f.codec || "")}" data-fix="${esc(f.fix || "")}" data-needs="${esc(n.kind)}" ${selected.has(f.id) ? "checked" : ""}></td>
       <td class="poster-col"><a href="#" data-id="${f.id}" class="poster" tabindex="-1">${posterImg(f.id)}</a></td>
-      <td class="name"><a href="#" data-id="${f.id}"><div class="f">${esc(f.name)}</div></a><div class="d">${esc(f.folder)}</div>${top ? `<div class="issues-mini">${top}</div>` : ""}${f.error ? `<div class="issues-mini">${esc(f.error)}</div>` : ""}</td>
-      <td>${esc(f.video)}</td><td>${esc(f.audio)}</td>
-      <td class="num">${gb(f.size)}</td><td class="num">${f.savings ? gb(f.savings) : "—"}</td>
-      <td><span class="pill ${f.status}">${STATUS_LABEL[f.status] || f.status}</span></td></tr>`;
+      <td class="name"><a href="#" data-id="${f.id}"><div class="f">${esc(f.name)}</div></a><div class="d">${esc(f.folder)}</div></td>
+      <td>${nobreak(f.video)}</td><td>${nobreak(f.audio)}</td>
+      <td class="num">${gb(f.size)}</td>
+      <td><span class="pill ${f.status}">${STATUS_LABEL[f.status] || f.status}</span></td>
+      <td>${needsCell(f, n)}</td></tr>`;
   }).join("") || `<tr><td colspan="8" class="muted">No files match.</td></tr>`;
   $$("#file-table .sel").forEach((c) => c.addEventListener("change", () => { toggleSel(c); updateSel(); }));
   $$("#file-table a[data-id]").forEach((a) => a.addEventListener("click", (e) => { e.preventDefault(); showDetail(a.dataset.id); }));
+  $$("#file-table [data-do]").forEach((b) => b.addEventListener("click", () => run(async () => {
+    if (b.dataset.do === "details") return showDetail(b.dataset.id);
+    b.disabled = true;
+    const r = await api("/api/jobs", { method: "POST", body: { file_ids: [+b.dataset.id], kind: "auto" } });
+    toast(r.added ? (b.dataset.do === "fix_level" ? "Level fix queued: it takes seconds." : "Queued. Follow it on the Convert page.") : "Already queued");
+    loadFiles();
+  })));
   $("#sel-all").checked = false; updateSel();
+}
+const nobreak = (t) => esc(t).replace(/-/g, "\u2011");  // keep "E-AC3" on one line
+const NEED_BUTTON = { fix_level: "Fix level", reencode: "Re-encode", convert: "Convert", manual: "Details", unreadable: "Details" };
+function needsCell(f, n) {
+  if (f.job) return `<div class="need"><span class="nchip job">${f.job === "running" ? "Working on it…" : "Queued"}</span></div>`;
+  if (n.kind === "none") return `<span class="muted">—</span>`;
+  const detail = n.kind === "unreadable" ? f.error : n.detail;
+  const btn = NEED_BUTTON[n.kind] ? `<button class="small act" data-do="${n.kind === "unreadable" ? "details" : n.kind === "manual" ? "details" : n.kind}" data-id="${f.id}">${NEED_BUTTON[n.kind]}</button>` : "";
+  return `<div class="need"><div><span class="nchip ${n.kind}">${esc(n.label)}</span>${detail ? `<div class="why">${esc(detail)}</div>` : ""}</div>${btn}</div>`;
+}
+let needsAt = 0;
+async function loadNeedsCounts() {
+  if (Date.now() - needsAt < 10000) return;
+  needsAt = Date.now();
+  const c = await api("/api/files/needs");
+  const any = ["fix_level", "reencode", "convert", "manual"].reduce((t, k) => t + (c[k] || 0), 0);
+  $$("#f-needs option").forEach((o) => {
+    const base = o.dataset.base || (o.dataset.base = o.textContent);
+    const count = o.value === "any" ? any : o.value ? c[o.value] || 0 : null;
+    o.textContent = count === null ? base : `${base} (${num(count)})`;
+  });
 }
 function posterImg(id) {
   return `<img src="/api/poster/${id}" alt="" loading="lazy" decoding="async" onerror="this.remove()">`;
 }
-function toggleSel(c) { c.checked ? selected.set(+c.value, { savings: +c.dataset.savings, codec: c.dataset.codec, fix: c.dataset.fix }) : selected.delete(+c.value); }
+function toggleSel(c) { c.checked ? selected.set(+c.value, { savings: +c.dataset.savings, codec: c.dataset.codec, fix: c.dataset.fix, needs: c.dataset.needs }) : selected.delete(+c.value); }
+const DOABLE = ["fix_level", "reencode", "convert"];
 function selIds(test) { return [...selected].filter(([, v]) => test(v)).map(([id]) => id); }
 function updateSel() {
-  const conv = selIds((v) => v.savings > 0).length, rep = selIds((v) => v.codec === "hevc").length;
-  $("#queue-selected").disabled = !conv; $("#queue-selected").textContent = conv ? `Convert selected (${conv})` : "Convert selected";
+  const rep = selIds((v) => v.codec === "hevc").length, doable = selIds((v) => DOABLE.includes(v.needs)).length;
+  $("#do-selected").disabled = !doable; $("#do-selected").textContent = doable ? `Do what's needed (${doable})` : "Do what's needed";
   const all = selected.size;
   $("#plex-selected").classList.toggle("hidden", !plexOn);
   $("#plex-selected").disabled = !all; $("#plex-selected").textContent = all ? `Make Plex re-read (${all})` : "Make Plex re-read";
-  const fix = selIds((v) => v.fix).length;
-  $("#fix-selected").disabled = !fix; $("#fix-selected").textContent = fix ? `Fix playback (${fix})` : "Fix playback";
   $("#repair-selected").disabled = !rep; $("#repair-selected").textContent = rep ? `Repair selected (${rep})` : "Repair selected";
 }
 let qTimer;
 $("#f-q").addEventListener("input", () => { clearTimeout(qTimer); qTimer = setTimeout(() => { if (!$("#f-q").value) issueFilter = ""; page = 0; loadFiles(); }, 300); });
-["#f-status", "#f-sort", "#f-cand"].forEach((s) => $(s).addEventListener("change", () => { page = 0; loadFiles(); }));
+["#f-needs", "#f-status", "#f-sort", "#f-cand"].forEach((s) => $(s).addEventListener("change", () => { page = 0; loadFiles(); }));
 $("#prev").addEventListener("click", () => { page--; loadFiles(); });
 $("#next").addEventListener("click", () => { page++; loadFiles(); });
 $("#sel-all").addEventListener("change", (e) => { $$("#file-table .sel").forEach((c) => { c.checked = e.target.checked; toggleSel(c); }); updateSel(); });
@@ -319,19 +388,14 @@ $("#plex-selected").addEventListener("click", () => run(async () => {
   selected.clear(); loadFiles();
   toast(`Plex is re-reading ${r.asked} file(s)` + (r.unknown ? `; ${r.unknown} aren't listed in Plex` : "") + ". Give it a few minutes.");
 }));
-$("#fix-selected").addEventListener("click", () => run(async () => {
-  const ids = selIds((v) => v.fix);
-  const relabel = selIds((v) => v.fix === "relabel").length, reencode = ids.length - relabel;
-  const parts = [];
-  if (relabel) parts.push(`${relabel} get a level fix (lossless, seconds each, starts right away)`);
-  if (reencode) parts.push(`${reencode} get re-encoded to HEVC (kept even if not smaller, as long as it's at most 15% bigger)`);
-  if (!confirm(`Fix playback for ${ids.length} file(s)? ${parts.join("; ")}. Every result is checked before it replaces the original.`)) return;
-  const r = await api("/api/jobs", { method: "POST", body: { file_ids: ids, kind: "fix" } });
-  selected.clear(); toast(`${r.added} fix(es) queued. Follow them on the Convert page.`); loadFiles();
-}));
-$("#queue-selected").addEventListener("click", () => run(async () => {
-  const r = await api("/api/jobs", { method: "POST", body: { file_ids: selIds((v) => v.savings > 0) } });
-  selected.clear(); toast(`${r.added} added to the convert queue`); loadFiles();
+$("#do-selected").addEventListener("click", () => run(async () => {
+  const ids = selIds((v) => DOABLE.includes(v.needs));
+  const count = (k) => selIds((v) => v.needs === k).length;
+  const parts = [["fix_level", "level fix (lossless, seconds each)"], ["reencode", "re-encode to HEVC"], ["convert", "convert to save space"]]
+    .filter(([k]) => count(k)).map(([k, t]) => `${count(k)} × ${t}`);
+  if (!confirm(`Queue ${ids.length} file(s)?\n\n${parts.join("\n")}\n\nEvery result is checked before it replaces the original. Files that need a look are left alone.`)) return;
+  const r = await api("/api/jobs", { method: "POST", body: { file_ids: ids, kind: "auto" } });
+  selected.clear(); needsAt = 0; toast(`${r.added} queued. Follow them on the Convert page.`); loadFiles();
 }));
 
 function deepHtml(d) {
@@ -361,6 +425,7 @@ async function showDetail(id) {
     <div class="kv"><div>Folder</div><div>${esc(f.path.split("/").slice(0, -1).join("/"))}</div>
     <div>Size</div><div>${gb(f.size)}${p.duration ? " · " + Math.round(p.duration / 60) + " min" : ""}${p.bitrate ? " · " + (p.bitrate / 1e6).toFixed(1) + " Mbps" : ""}</div>
     ${f.probe ? `<div>Container</div><div>${esc(containerName(p.container))}</div><div>Video</div><div>${v}</div><div>Audio</div><div>${au}</div><div>Subtitles</div><div>${su}</div>` : ""}</div>
+    ${a.needs && a.needs.kind !== "none" ? `<div class="need-box"><span class="nchip ${a.needs.kind}">${esc(a.needs.label)}</span> ${esc(a.needs.detail)}</div>` : ""}
     ${!f.probe ? "" : `<h4>Findings</h4>`}${!f.probe ? "" : a.issues.length ? a.issues.map((i) => `<div class="issue"><span class="pill ${i.severity}">${i.severity}</span><div>${esc(i.message)}<div class="muted">${esc(i.fix)}</div></div></div>`).join("") : '<p class="muted">Direct plays with no issues.</p>'}
     ${f.probe_error ? `<div class="error-box"><b>Couldn't read this file:</b> ${esc(f.error_explained)}<div class="muted" style="font-size:12px;margin-top:4px">ffmpeg said: ${esc(f.probe_error)}</div><div class="muted" style="font-size:12px;margin-top:4px">Fix it by replacing the file (for example, download it again), or ignore or delete it below.</div></div>` : ""}
     ${f.ignored ? `<p class="muted">This file is <b>ignored</b>: it's left out of reports, counts, conversions and scans.</p>` : ""}
@@ -476,10 +541,10 @@ function jobResult(j) {
   if (j.status === "done" && j.kind !== "repair" && j.old_size && j.new_size) {
     const saved = j.old_size - j.new_size, pct = Math.round((saved / j.old_size) * 100);
     return `<div><b>${gb(j.old_size)}</b> → <b style="color:var(--ok)">${gb(j.new_size)}</b></div>
-      <div class="muted" style="font-size:12px">Saved ${gb(saved)} · ${pct}% smaller</div>`;
+      <div class="muted" style="font-size:12px">Saved ${gb(saved)} · ${pct}% smaller${j.quality ? ` · ${esc(j.quality)}` : ""}</div>`;
   }
   if (j.status === "skipped" && j.old_size && j.new_size) {
-    return `<div>${gb(j.old_size)} → ${gb(j.new_size)}</div><div class="muted" style="font-size:12px">${msg}</div>`;
+    return `<div>${gb(j.old_size)} → ${gb(j.new_size)}</div><div class="muted" style="font-size:12px">${msg}${j.quality && !msg.includes("quality") ? ` · ${esc(j.quality)}` : ""}</div>`;
   }
   if (j.status === "running") {
     if (msg.startsWith("Paused")) return `<span class="muted" style="font-size:12px">${msg}</span>`;
@@ -494,7 +559,7 @@ async function loadJobs(quiet) {
   try {
     const jobs = await api("/api/jobs");
     $("#job-table tbody").innerHTML = jobs.map((j) => `<tr>
-      <td class="name"><div class="f">${esc(j.path.split("/").pop())}</div><div class="d">${{ repair: "Repair (no re-encode)", fix: "Re-encode for direct play" }[j.kind] || "Convert to HEVC"}${j.worker_name && j.status !== "queued" ? ` · on ${esc(j.worker_name)}` : ""}</div></td>
+      <td class="name"><div class="f">${esc(j.path.split("/").pop())}</div><div class="d">${{ repair: "Repair (no re-encode)", fix: "Re-encode for direct play" }[j.kind] || "Convert to HEVC"}${j.worker_name && j.status !== "queued" ? ` · on ${esc(j.worker_name)}` : ""}${j.origin === "auto" ? " · automatic (new file)" : ""}</div></td>
       <td>${(j.status === "running" && (j.message || "").startsWith("Paused")) ? `<span class="pill warning">paused</span>` : `<span class="pill ${j.status}">${j.status}</span>`}</td>
       <td>${j.status === "running" ? `<div class="bar"><div style="width:${j.progress}%"></div></div><span class="muted">${j.progress.toFixed(0)}%</span>` : ""}</td>
       <td>${jobResult(j)}</td>
@@ -623,6 +688,9 @@ async function loadSettings() {
   }
   $("#libs").innerHTML = ""; s.libraries.forEach(libLine);
   $("#maps").innerHTML = ""; s.path_mappings.forEach(mapLine);
+  $("#hook-url").textContent = location.origin + "/api/hooks/new-files";
+  const nf = st.new_files || {};
+  $("#new-files-status").textContent = nf.last_check ? `Last check ${ago(nf.last_check)}: ${nf.last_found} new or changed file${nf.last_found === 1 ? "" : "s"}.` : "";
   const av = st.worker.encoders_available || [];
   const hw = st.worker.hardware || [];
   $("#enc-available").textContent = av.length

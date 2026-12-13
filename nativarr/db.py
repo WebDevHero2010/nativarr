@@ -54,6 +54,12 @@ CREATE TABLE IF NOT EXISTS playback_events (
     at REAL
 );
 CREATE INDEX IF NOT EXISTS playback_at ON playback_events(at);
+CREATE INDEX IF NOT EXISTS playback_file ON playback_events(file_id);
+
+CREATE TABLE IF NOT EXISTS alert_dismissals (
+    file_id INTEGER PRIMARY KEY,
+    at REAL               -- plays before this time are no longer shown as alerts
+);
 
 CREATE TABLE IF NOT EXISTS jobs (
     id INTEGER PRIMARY KEY,
@@ -127,12 +133,19 @@ def init() -> None:
             c.execute("ALTER TABLE files ADD COLUMN ignored INTEGER DEFAULT 0")
         if "no_convert" not in cols:  # databases from early builds
             c.execute("ALTER TABLE files ADD COLUMN no_convert INTEGER DEFAULT 0")
+        if "action" not in cols:  # 0.7.0: what each file needs; filled in by scanner.reanalyze_all at startup
+            c.execute("ALTER TABLE files ADD COLUMN action TEXT")
         jcols = {r[1] for r in c.execute("PRAGMA table_info(jobs)")}
         if "kind" not in jcols:
             c.execute("ALTER TABLE jobs ADD COLUMN kind TEXT DEFAULT 'convert'")
+        if "quality" not in jcols:  # 0.7.0: quality check result, e.g. "VMAF 94.1"
+            c.execute("ALTER TABLE jobs ADD COLUMN quality TEXT")
+        if "origin" not in jcols:  # 0.7.0: 'auto' for jobs queued by the new-file check
+            c.execute("ALTER TABLE jobs ADD COLUMN origin TEXT")
         if "worker" not in jcols:  # 0.6.0: remote workers
             c.execute("ALTER TABLE jobs ADD COLUMN worker TEXT")
             c.execute("ALTER TABLE jobs ADD COLUMN lease_until REAL")
+        c.execute("CREATE INDEX IF NOT EXISTS files_action ON files(action)")
         version = c.execute("PRAGMA user_version").fetchone()[0]
         if version < 1:
             # 0.5.8: conversions are now capped below the original's bitrate, so files skipped before

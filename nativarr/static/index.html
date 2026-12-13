@@ -12,7 +12,7 @@
   <div class="brand"><img src="/static/icon.svg" alt="" width="26" height="26"> Nativarr
     <a id="ver-badge" class="ver" href="https://github.com/WebDevHero2010/nativarr" target="_blank" rel="noopener"></a></div>
   <nav id="tabs">
-    <button data-tab="overview" class="active">Overview</button>
+    <button data-tab="overview" class="active">Overview<span id="alert-badge" class="badge hidden" title="Files Plex transcoded recently"></span></button>
     <button data-tab="library">Library</button>
     <button data-tab="rename">Rename</button>
     <button data-tab="convert">Convert</button>
@@ -54,6 +54,10 @@
       <p class="muted small-note">You can leave this page or close the browser. The scan keeps running on the NAS, and results appear as files are checked.</p>
     </div>
     <div id="plex-warning" class="card warn-card hidden"></div>
+    <div id="alerts-card" class="card alerts-card hidden">
+      <div class="card-head"><h3>Recently transcoded</h3><span class="muted" id="alerts-note"></span></div>
+      <div id="alerts-list"></div>
+    </div>
     <div id="deep-card" class="card scan-card hidden">
       <div class="scan-head"><h3 id="deep-title">Deep checking 4K files</h3><button id="deep-stop" class="small">Stop</button></div>
       <div class="bigbar" style="margin-top:12px"><div id="deep-fill"></div></div>
@@ -80,6 +84,16 @@
   <section id="library" class="tab">
     <div class="filters">
       <input id="f-q" type="search" placeholder="Search file names">
+      <select id="f-needs" title="What each file needs">
+        <option value="">Needs: show all</option>
+        <option value="any">Needs something</option>
+        <option value="fix_level">Fix level (lossless)</option>
+        <option value="reencode">Re-encode</option>
+        <option value="convert">Convert</option>
+        <option value="manual">Needs a look</option>
+        <option value="check">Check (warnings)</option>
+        <option value="none">Nothing to do</option>
+      </select>
       <select id="f-status">
         <option value="">All files</option>
         <option value="transcode">Will transcode</option>
@@ -91,20 +105,20 @@
       <select id="f-sort">
         <option value="path">Sort: name</option>
         <option value="size">Sort: size</option>
+        <option value="needs">Sort: what's needed</option>
         <option value="savings">Sort: space savings</option>
       </select>
       <label class="check"><input id="f-cand" type="checkbox"> Only space-saving candidates</label>
     </div>
     <div class="row">
-      <button id="queue-selected" class="primary" disabled>Convert selected</button>
-      <button id="fix-selected" disabled title="Make the selected files direct play: a lossless level fix where the label is wrong, otherwise a re-encode to HEVC that doesn't need to save space">Fix playback</button>
+      <button id="do-selected" class="primary" disabled title="Queues what the Needs column says for each selected file: Fix level, Re-encode or Convert. Files that need a look are left alone.">Do what's needed</button>
       <button id="plex-selected" disabled class="hidden" title="Plex decides direct play from what it stored about each file. Use this after files were fixed or replaced.">Make Plex re-read</button>
       <button id="repair-selected" disabled title="Rebuild the video stream headers of the selected HEVC files (no re-encode)">Repair selected</button>
       <span id="lib-count" class="muted"></span>
     </div>
     <div class="table-wrap">
       <table id="file-table">
-        <thead><tr><th><input type="checkbox" id="sel-all"></th><th class="poster-col"></th><th>File</th><th>Video</th><th>Audio</th><th>Size</th><th>Save</th><th>Status</th></tr></thead>
+        <thead><tr><th><input type="checkbox" id="sel-all"></th><th class="poster-col"></th><th>File</th><th>Video</th><th>Audio</th><th>Size</th><th>Plays as</th><th class="needs-col">Needs</th></tr></thead>
         <tbody></tbody>
       </table>
     </div>
@@ -249,7 +263,30 @@
           <label>To <input name="schedule_end" type="time"></label>
         </div>
         <label class="check"><input type="checkbox" name="pause_when_streaming"> Pause while someone is watching Plex</label>
+        <label>Quality check after each re-encode
+          <select name="quality_check">
+            <option value="keep">Compare with the original, and keep the original if quality drops too much</option>
+            <option value="report">Compare and show the score, but always use the new file</option>
+            <option value="off">Off</option>
+          </select>
+        </label>
+        <label>Lowest acceptable quality (VMAF, 0–100: 93+ looks identical, 85 minor differences, under 80 clearly worse) <input name="quality_min" type="number" min="50" max="99"></label>
         <label>Backup folder for originals (leave empty to replace them) <input name="backup_dir" placeholder="/backup"></label>
+      </div>
+
+      <div class="card">
+        <h3>New downloads</h3>
+        <label>Check for new files every (minutes, 0 = only when Sonarr/Radarr say so) <input name="new_files_minutes" type="number" min="0" max="1440"></label>
+        <label>Fix new files on their own
+          <select name="auto_fix_new">
+            <option value="off">Off: just show what they need</option>
+            <option value="lossless">Lossless fixes only (level fixes: seconds, nothing re-encoded)</option>
+            <option value="all">Everything they need (also re-encodes and conversions, on the schedule)</option>
+          </select>
+        </label>
+        <p class="muted small-note">The check only looks at new or changed files, and waits until a file has stopped changing for 2 minutes. On a NAS whose disks sleep, a long interval (or Sonarr/Radarr only) lets them rest.</p>
+        <p class="muted small-note"><b>Sonarr / Radarr:</b> Settings → Connect → + → Webhook, tick <i>On Import</i> and <i>On Upgrade</i>, method POST, URL <code id="hook-url"></code>. If you set a Nativarr password, enter it there too.</p>
+        <p class="muted small-note" id="new-files-status"></p>
       </div>
 
       <div class="card">

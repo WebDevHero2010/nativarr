@@ -223,6 +223,43 @@ def fix_plan(info: dict[str, Any], profile: dict[str, Any], issues: list[dict[st
     return {"action": "reencode", "label": "Re-encode for direct play"}
 
 
+# What a file needs, in one word: the Library's "Needs" column and filter.
+NEEDS = {"fix_level": "Fix level", "reencode": "Re-encode", "convert": "Convert", "manual": "Needs a look",
+         "check": "Check", "none": "Nothing", "unreadable": "Unreadable"}
+
+
+def needs(a: dict[str, Any]) -> dict[str, str]:
+    """Sum up an analysis as the one thing to do about the file, with a short reason."""
+    fix = a.get("fix") or {}
+    sav = a.get("savings") or {}
+    issues = a.get("issues") or []
+    blocking = [i for i in issues if i["severity"] == TRANSCODE]
+    video = [i for i in blocking if i["category"] == "video"]
+    others = [i for i in blocking if i["category"] != "video"]
+    also = f" · also: {others[0]['message']}" if others else ""
+
+    def out(kind: str, detail: str) -> dict[str, str]:
+        return {"kind": kind, "label": NEEDS[kind], "detail": detail}
+
+    if fix.get("action") == "relabel":
+        lvl = next((i["message"].split(" is above")[0] for i in video if "level" in i["message"]), "Level")
+        return out("fix_level", f"{lvl} is mislabeled → relabel to {fix['level']:g} (lossless, seconds){also}")
+    if fix.get("action") == "reencode":
+        what = video[0]["message"] if video else "Video the device can't decode"
+        return out("reencode", f"{what} → re-encode to HEVC{also}")
+    if video and sav.get("candidate"):
+        return out("convert", f"{video[0]['message']} → converting fixes it and saves about {_size(sav['bytes'])}{also}")
+    if blocking:
+        i = blocking[0]
+        return out("manual", i["message"] + (f" → {i['fix']}" if i.get("fix") else ""))
+    if sav.get("candidate"):
+        return out("convert", f"Plays fine · converting to HEVC saves about {_size(sav['bytes'])}")
+    warnings = [i for i in issues if i["severity"] == WARNING]
+    if warnings:
+        return out("check", warnings[0]["message"])
+    return out("none", "")
+
+
 def estimate_savings(info: dict[str, Any], settings: Any = None) -> dict[str, Any]:
     min_size = (getattr(settings, "min_file_size_mb", 700) or 0) * 1024 * 1024
     no = {"candidate": False, "bytes": 0, "reason": ""}

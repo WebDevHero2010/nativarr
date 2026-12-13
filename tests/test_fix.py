@@ -88,3 +88,61 @@ def test_reencode_fix_end_to_end(env, monkeypatch):
     assert job["status"] == "done" and "direct play" in job["message"], (job["message"], job["old_size"], job["new_size"])
     assert probe.probe(str(path))["video"][0]["pix_fmt"] == "yuv420p"
     assert db.one("SELECT status FROM files")["status"] == "ok"
+
+
+def test_needs_sums_up_each_file():
+    def kind(i):
+        a = analyze.analyze(i, SHIELD)
+        return analyze.needs(a)["kind"]
+    assert kind(info()) == "fix_level"
+    assert kind(info(codec="av1", level=None)) == "reencode"
+    assert kind(info(level=4.1)) == "none"
+    assert kind(info(codec="h264", level=4.1, bitrate=12_000_000)) == "convert"
+    dv = info(level=5.1, w=3840, h=2160, bitrate=40_000_000)
+    dv["video"][0].update(hdr="dolby_vision", dv_profile=4)
+    assert kind(dv) == "manual"
+    n = analyze.needs(analyze.analyze(info(), SHIELD))
+    assert n["label"] == "Fix level" and "6.2" in n["detail"] and "5.1" in n["detail"]
+
+
+@ffmpeg_only
+def test_new_files_are_found_and_fixed_on_their_own(env, monkeypatch):
+    import os
+    import shutil
+    import time
+    from nativarr import config, converter, db, scanner
+    path = _library(env, "Show - S01E01.mkv", ["-b:v", "1M", "-x265-params", "level-idc=62:log-level=error",
+                                               "-preset", "ultrafast"])
+    config.save(config.load().model_copy(update={"auto_fix_new": "lossless"}))
+    assert scanner.check_new() == []                      # nothing new since the scan
+
+    new = path.with_name("Show - S01E02.mkv")
+    shutil.copyfile(path, new)                            # "downloaded" just now: still settling
+    assert scanner.check_new() == []
+    old = time.time() - 600
+    os.utime(new, (old, old))                             # settled
+    ids = scanner.check_new()
+    assert len(ids) == 1
+    job = db.one("SELECT * FROM jobs WHERE file_id=?", (ids[0],))
+    assert job["kind"] == "repair" and job["origin"] == "auto"
+
+    # With auto-fix off, new files are only checked.
+    config.save(config.load().model_copy(update={"auto_fix_new": "off"}))
+    third = path.with_name("Show - S01E03.mkv")
+    shutil.copyfile(path, third)
+    os.utime(third, (old, old))
+    assert len(scanner.check_new()) == 1
+    assert db.one("SELECT COUNT(*) n FROM jobs")["n"] == 1
+    converter._wake.clear()
+
+
+def test_sonarr_hook(env, monkeypatch):
+    from fastapi.testclient import TestClient
+    from nativarr import main, scanner
+    scanner._check_now.clear()
+    c = TestClient(main.app)
+    assert c.post("/api/hooks/new-files", json={"eventType": "Test"}).json()["message"].startswith("Nativarr")
+    assert not scanner._check_now.is_set()
+    c.post("/api/hooks/new-files", json={"eventType": "Download"}, headers={"user-agent": "Sonarr/4.0"})
+    assert scanner._check_now.is_set() and scanner.newfiles["reason"] == "Download from Sonarr"
+    scanner._check_now.clear()

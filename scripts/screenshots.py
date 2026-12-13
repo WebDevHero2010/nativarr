@@ -160,7 +160,8 @@ def media(kind: str) -> tuple[dict, float]:
         "played_transcode": (v("hevc", 3840, 2160, 10, "hdr10", level=5.1, profile="Main 10"),
                              [a("eac3", 6)], [s("subrip")], 18.9),
         "episode": (v("h264", 1920, 1080, profile="High", level=4.0), [a("eac3")], [s("subrip")], 2.3),
-        "episode_hevc": (v("hevc", 1920, 1080, 10, profile="Main 10", level=4.1), [a("eac3")], [], 1.2),
+        # Mislabeled level, like many anime encodes: fits 5.1 but says 6.2.
+        "episode_hevc": (v("hevc", 1920, 1080, 10, profile="Main 10", level=6.2), [a("eac3")], [], 1.2),
     }
     vid, aud, subs, size = table[kind]
     minutes = {"episode": 47, "episode_hevc": 44}.get(kind, 120)
@@ -194,18 +195,19 @@ def seed() -> dict:
         real(path).parent.mkdir(parents=True, exist_ok=True)
         real(path).touch()
         if error:
-            fid = db.execute("INSERT INTO files (path, library, kind, size, mtime, status, probe_error, scanned_at) "
-                             "VALUES (?,?,?,?,?, 'error', ?, ?)",
+            fid = db.execute("INSERT INTO files (path, library, kind, size, mtime, status, probe_error, scanned_at, "
+                             "action) VALUES (?,?,?,?,?, 'error', ?, ?, 'unreadable')",
                              (str(path), str(library), lib_type, int(0.6 * GB), time.time(), error, time.time()))
             return fid
         info, _ = media(kind)
         info.update(extra or {})
         res = analyze.analyze(info, prof, s)
+        res["needs"] = analyze.needs(res)
         return db.execute("INSERT INTO files (path, library, kind, size, mtime, probe, analysis, status, savings, "
-                          "scanned_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                          "scanned_at, action) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                           (str(path), str(library), lib_type, info["size"], time.time(), json.dumps(info),
                            json.dumps(res), res["status"], res["savings"]["bytes"] if res["savings"]["candidate"] else 0,
-                           time.time()))
+                           time.time(), res["needs"]["kind"]))
 
     for i, (title, year, kind) in enumerate(MOVIES):
         folder = lib_movies / f"{title} ({year})"
@@ -266,11 +268,14 @@ def seed() -> dict:
     running = job("The Glass Orchard", "running", 11.8, progress=42.0, worker=wid,
                   message="Den Laptop: NVIDIA NVENC · 6.8× · about 9 min left")
     db.execute("UPDATE workers SET job_id=? WHERE id=?", (running, wid))
+    db.execute("UPDATE jobs SET quality='VMAF 95.8' WHERE status='done' AND kind='convert'")
     job("Paper Moons", "queued", 9.6)
     job("Harborlight 3", "queued", 2.3)
 
     # Playback history
-    plays = [("Iron Lantern (2016)", "Iron Lantern", "SHIELD", "Elliott", "transcode", "transcode", 3600),
+    plays = [("The Orbit Club · S02E05 · Escape Velocity", "The Orbit Club 5", "SHIELD", "Elliott", "transcode",
+              "direct play", 1500),
+             ("Iron Lantern (2016)", "Iron Lantern", "SHIELD", "Elliott", "transcode", "transcode", 3600),
              ("Neon Harbor (2021)", "Neon Harbor", "SHIELD", "Elliott", "direct play", "direct play", 5200),
              ("Harborlight · S01E02 · Low Tide", "Harborlight 2", "Living Room TV", "Sam", "direct play", "copy", 9000),
              ("Wildflower Season (2022)", "Wildflower Season", "iPhone", "Sam", "direct play", "direct play", 26000),
@@ -337,8 +342,15 @@ async def capture(ids: dict) -> None:
         await tab("overview")
         await shot("overview", full=True)
         await tab("library")
-        await page.wait_for_timeout(1500)  # posters
+        await page.select_option("#f-needs", "any")
+        await page.select_option("#f-sort", "needs")
+        await page.wait_for_timeout(1800)  # posters
+        await page.set_viewport_size({"width": 1400, "height": 900})
         await shot("library")
+        await page.set_viewport_size({"width": 1280, "height": 800})
+        await page.select_option("#f-needs", "")
+        await page.select_option("#f-sort", "path")
+        await page.wait_for_timeout(1200)
         await page.click(f'#file-table a[data-id="{ids["The Last Signal"]}"] >> nth=0')
         await page.wait_for_timeout(1200)
         await page.set_viewport_size({"width": 1280, "height": 1000})

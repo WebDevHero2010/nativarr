@@ -70,8 +70,11 @@ def reanalyze_all() -> None:
         a = analyze.analyze(json.loads(r["probe"]), prof, s)
         if r["no_convert"]:
             a = skip_savings(a)
-        updates.append((json.dumps(a), a["status"], a["savings"]["bytes"] if a["savings"]["candidate"] else 0, r["id"]))
-    db.executemany("UPDATE files SET analysis=?, status=?, savings=? WHERE id=?", updates)
+        a["needs"] = analyze.needs(a)
+        updates.append((json.dumps(a), a["status"], a["savings"]["bytes"] if a["savings"]["candidate"] else 0,
+                        a["needs"]["kind"], r["id"]))
+    db.executemany("UPDATE files SET analysis=?, status=?, savings=?, action=? WHERE id=?", updates)
+    db.execute("UPDATE files SET action='unreadable' WHERE probe IS NULL AND status='error'")
 
 
 def skip_savings(a: dict) -> dict:
@@ -94,19 +97,23 @@ def scan_file(path: str, library: str, kind: str, size: int, mtime: float) -> No
                 if prev.get(key):
                     info[key] = prev[key]
         a = analyze.analyze(info, prof, s)
+        a["needs"] = analyze.needs(a)
         db.execute(
-            """INSERT INTO files (path, library, kind, size, mtime, probe, analysis, status, savings, probe_error, scanned_at)
-               VALUES (?,?,?,?,?,?,?,?,?,NULL,?)
+            """INSERT INTO files (path, library, kind, size, mtime, probe, analysis, status, savings, probe_error,
+               scanned_at, action)
+               VALUES (?,?,?,?,?,?,?,?,?,NULL,?,?)
                ON CONFLICT(path) DO UPDATE SET library=excluded.library, kind=excluded.kind, size=excluded.size,
                mtime=excluded.mtime, probe=excluded.probe, analysis=excluded.analysis, status=excluded.status,
-               savings=excluded.savings, probe_error=NULL, scanned_at=excluded.scanned_at, no_convert=0""",
+               savings=excluded.savings, probe_error=NULL, scanned_at=excluded.scanned_at, no_convert=0,
+               action=excluded.action""",
             (path, library, kind, size, mtime, json.dumps(info), json.dumps(a), a["status"],
-             a["savings"]["bytes"] if a["savings"]["candidate"] else 0, db.now()))
+             a["savings"]["bytes"] if a["savings"]["candidate"] else 0, db.now(), a["needs"]["kind"]))
     except probe.ProbeError as e:
         db.execute(
-            """INSERT INTO files (path, library, kind, size, mtime, status, probe_error, scanned_at)
-               VALUES (?,?,?,?,?,'error',?,?)
+            """INSERT INTO files (path, library, kind, size, mtime, status, probe_error, scanned_at, action)
+               VALUES (?,?,?,?,?,'error',?,?,'unreadable')
                ON CONFLICT(path) DO UPDATE SET size=excluded.size, mtime=excluded.mtime, status='error',
+               action='unreadable',
                probe_error=excluded.probe_error, probe=NULL, analysis=NULL, scanned_at=excluded.scanned_at""",
             (path, library, kind, size, mtime, str(e), db.now()))
 
@@ -185,12 +192,87 @@ def start_scan(full: bool = False) -> bool:
     return True
 
 
+SETTLE_SECONDS = 120   # a file changed this recently may still be copying; the next check picks it up
+newfiles: dict[str, Any] = {"last_check": None, "last_found": 0, "last_new": [], "running": False, "reason": ""}
+_new_lock = threading.Lock()
+_check_now = threading.Event()
+
+
+def check_new(reason: str = "timer") -> list[int]:
+    """Light check for new downloads: list the library folders and check only files that are new or changed.
+    Unlike a scan, nothing is removed and other files aren't re-checked, so it's cheap enough to run often.
+    Returns the ids of the files it checked; queues fixes for them if that's turned on."""
+    if state["running"] or not _new_lock.acquire(blocking=False):
+        return []
+    newfiles.update(running=True, reason=reason)
+    checked: list[int] = []
+    try:
+        s = config.load()
+        known = {r["path"]: r for r in db.rows("SELECT path, size, mtime, ignored FROM files")}
+        now = time.time()
+        for lib in s.libraries:
+            if not os.path.isdir(lib.path):
+                continue
+            for path, size, mtime in walk_library(lib.path):
+                old = known.get(path)
+                if old and (old["ignored"] or (old["size"] == size and abs(old["mtime"] - mtime) <= 1)):
+                    continue
+                if now - mtime < SETTLE_SECONDS:
+                    continue
+                if db.one("SELECT id FROM jobs WHERE path=? AND status IN ('queued','running')", (path,)):
+                    continue  # Nativarr itself is changing this file
+                scan_file(path, lib.path, lib.type, size, mtime)
+                row = db.one("SELECT id FROM files WHERE path=?", (path,))
+                if row:
+                    checked.append(row["id"])
+        if checked:
+            log.info("New-file check (%s): %d new or changed file(s)", reason, len(checked))
+            auto_fix(checked, s)
+        newfiles.update(last_found=len(checked), last_new=checked[-20:])
+    except Exception:
+        log.exception("New-file check failed")
+    finally:
+        newfiles.update(running=False, last_check=time.time())
+        _new_lock.release()
+    return checked
+
+
+def auto_fix(file_ids: list[int], s: config.Settings) -> int:
+    """Queue fixes for new files, as allowed by the "Fix new files on their own" setting."""
+    if s.auto_fix_new == "off" or not file_ids:
+        return 0
+    from . import converter  # imported here: converter imports this module
+    allowed = {"fix_level"} if s.auto_fix_new == "lossless" else {"fix_level", "reencode", "convert"}
+    marks = ",".join("?" * len(file_ids))
+    ids = [r["id"] for r in db.rows(f"SELECT id, action FROM files WHERE id IN ({marks}) AND ignored=0",
+                                     file_ids) if r["action"] in allowed]
+    added = converter.enqueue(ids, kind="auto", origin="auto") if ids else 0
+    if added:
+        log.info("Queued %d automatic fix(es) for new files", added)
+    return added
+
+
+def request_check(reason: str = "hook") -> None:
+    """Ask for a new-file check soon (used by the Sonarr/Radarr hook). Several requests in a row become one check."""
+    newfiles["reason"] = reason
+    _check_now.set()
+
+
 def scheduler_loop() -> None:
-    """Rescan on an interval so new downloads show up without clicking anything."""
-    last = 0.0
+    """Rescan on an interval, and look for new downloads every few minutes or when Sonarr/Radarr say so."""
+    last_scan = 0.0  # scan once at startup, as before
+    last_new = 0.0
     while True:
-        hours = config.load().scan_interval_hours
-        if hours > 0 and time.time() - last > hours * 3600:
-            last = time.time()
+        s = config.load()
+        if s.scan_interval_hours > 0 and time.time() - last_scan > s.scan_interval_hours * 3600:
+            last_scan = time.time()
             run_scan()
-        time.sleep(60)
+            last_new = time.time()
+        hooked = _check_now.is_set()
+        if hooked or (s.new_files_minutes > 0 and time.time() - last_new > s.new_files_minutes * 60):
+            if hooked:
+                _check_now.clear()
+                time.sleep(SETTLE_SECONDS + 5)  # a freshly copied file counts as settled after this
+            last_new = time.time()
+            check_new(newfiles["reason"] if hooked else "timer")
+        _check_now.wait(30)

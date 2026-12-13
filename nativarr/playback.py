@@ -59,13 +59,58 @@ def record(local_path: str, player: str, video: str, audio: str, when: float | N
                         "when": stamp.strftime("%b %-d")}
     s = config.load()
     a = analyze.analyze(info, profiles.get(s.device_profile), s)
-    db.execute("UPDATE files SET probe=?, analysis=?, status=?, savings=? WHERE id=?",
+    a["needs"] = analyze.needs(a)
+    db.execute("UPDATE files SET probe=?, analysis=?, status=?, savings=?, action=? WHERE id=?",
                (json.dumps(info), json.dumps(a), a["status"],
-                a["savings"]["bytes"] if a["savings"]["candidate"] else 0, f["id"]))
+                a["savings"]["bytes"] if a["savings"]["candidate"] else 0, a["needs"]["kind"], f["id"]))
     db.execute("INSERT INTO playback_events (file_id, path, title, player, user, video, audio, at) "
                "VALUES (?,?,?,?,?,?,?,?)", (f["id"], local_path, title, player, user, video, audio, stamp.timestamp()))
     db.execute("DELETE FROM playback_events WHERE id <= (SELECT MAX(id) - 2000 FROM playback_events)")
     return True
+
+
+ALERT_DAYS = 30  # how far back "Recently transcoded" looks
+
+
+def recent_transcodes(days: int = ALERT_DAYS) -> list[dict[str, Any]]:
+    """Files Plex transcoded recently that haven't been dealt with.
+
+    state "open": the last play transcoded and nothing changed since.
+    state "fixed": Nativarr fixed or converted the file after that play; play it again to confirm.
+    A file drops off once a later play direct plays (or direct streams), or when it's dismissed."""
+    since = time.time() - days * 86400
+    rows = db.rows(
+        "SELECT e.*, f.analysis, f.status AS file_status, f.ignored FROM playback_events e "
+        "JOIN files f ON f.id = e.file_id "
+        "WHERE e.at > ? AND e.id = (SELECT MAX(id) FROM playback_events x WHERE x.file_id = e.file_id) "
+        "AND (e.video = 'transcode' OR e.audio = 'transcode') "
+        "AND NOT EXISTS (SELECT 1 FROM alert_dismissals d WHERE d.file_id = e.file_id AND d.at >= e.at) "
+        "ORDER BY e.at DESC LIMIT 100", (since,))
+    out = []
+    for r in rows:
+        if r["ignored"]:
+            continue
+        fixed = db.one("SELECT kind, message, finished_at FROM jobs WHERE file_id=? AND status='done' AND finished_at > ? "
+                       "ORDER BY finished_at DESC LIMIT 1", (r["file_id"], r["at"]))
+        active = db.one("SELECT status FROM jobs WHERE file_id=? AND status IN ('queued','running') LIMIT 1",
+                        (r["file_id"],))
+        a = json.loads(r["analysis"]) if r["analysis"] else {}
+        what = "video" if r["video"] == "transcode" else "audio"
+        out.append({"file_id": r["file_id"], "title": r["title"] or r["path"].rsplit("/", 1)[-1],
+                    "path": r["path"], "player": r["player"], "user": r["user"], "at": r["at"],
+                    "what": what, "video": r["video"], "audio": r["audio"],
+                    "state": "fixed" if fixed else "open", "fixed": fixed, "job": (active or {}).get("status"),
+                    "needs": a.get("needs"), "file_status": r["file_status"]})
+    return out
+
+
+def open_alerts() -> int:
+    return sum(1 for a in recent_transcodes() if a["state"] == "open")
+
+
+def dismiss(file_id: int) -> None:
+    db.execute("INSERT INTO alert_dismissals (file_id, at) VALUES (?, ?) "
+               "ON CONFLICT(file_id) DO UPDATE SET at=excluded.at", (file_id, time.time()))
 
 
 def title_of(item: dict) -> str:
