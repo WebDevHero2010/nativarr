@@ -504,7 +504,7 @@ def plex_import():
         secs = plex.sections(s)
     except plex.PlexError as e:
         raise HTTPException(400, str(e)) from e
-    added, missing = [], []
+    added, missing, linked = [], [], []
     existing = {lb.path for lb in s.libraries}
     libs = list(s.libraries)
     for sec in secs:
@@ -515,11 +515,12 @@ def plex_import():
                 continue
             if local in existing:
                 libs = [lb.model_copy(update={"plex_section": sec["key"]}) if lb.path == local else lb for lb in libs]
+                linked.append(local)
                 continue
             libs.append(config.Library(path=local, type=sec["type"], plex_section=sec["key"]))
             added.append(local)
     config.save(s.model_copy(update={"libraries": libs}))
-    return {"added": added, "missing": missing}
+    return {"added": added, "missing": missing, "linked": linked}
 
 
 # ---------------------------------------------------------------- renames

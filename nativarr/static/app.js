@@ -666,7 +666,7 @@ $("#pb-transcodes").addEventListener("change", loadPlayback);
 let settings = null;
 function libLine(l = { path: "", type: "movies" }) {
   const div = document.createElement("div"); div.className = "libline";
-  div.innerHTML = `<input class="lp" value="${esc(l.path)}" placeholder="/media/Movies"><select class="lt"><option value="movies">Movies</option><option value="tv">TV shows</option></select><button type="button" class="small rm">Remove</button>`;
+  div.innerHTML = `<input class="lp" value="${esc(l.path)}" placeholder="/media/Movies">${l.plex_section ? `<span class="pill ok" title="Linked to Plex library ${esc(l.plex_section)}">Plex ✓</span>` : ""}<select class="lt"><option value="movies">Movies</option><option value="tv">TV shows</option></select><button type="button" class="small rm">Remove</button>`;
   $(".lt", div).value = l.type; div.dataset.section = l.plex_section || "";
   $(".rm", div).addEventListener("click", () => div.remove());
   $("#libs").appendChild(div);
@@ -722,7 +722,10 @@ $("#plex-test").addEventListener("click", () => run(async () => {
 $("#plex-import").addEventListener("click", () => run(async () => {
   await api("/api/settings", { method: "PUT", body: collect() });
   const r = await api("/api/plex/import", { method: "POST" });
-  let msg = `Added ${r.added.length} librar${r.added.length === 1 ? "y" : "ies"}.`;
+  const lib = (n) => `${n} librar${n === 1 ? "y" : "ies"}`;
+  let msg = [r.linked.length ? `Linked ${lib(r.linked.length)} you already had to Plex.` : "",
+             r.added.length ? `Added ${lib(r.added.length)} from Plex.` : "",
+             !r.linked.length && !r.added.length ? "No Plex movie or TV libraries matched a folder here." : ""].join(" ").trim();
   if (r.missing.length) msg += ` Not found here: ${r.missing.map((m) => m.local).join(", ")}. Add a path mapping, then try again.`;
   toast(msg); loadSettings();
 }));
