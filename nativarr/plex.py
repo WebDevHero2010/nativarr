@@ -263,14 +263,48 @@ _cache: dict[str, Any] = {"at": 0.0, "map": {}, "stats": {}, "failed_at": 0.0}
 _cache_lock = threading.Lock()
 
 
-def metadata_by_path(max_age: int = 600) -> dict[str, dict[str, Any]]:
-    """Map local file path -> what Plex matched it to. Cached for a few minutes."""
-    with _cache_lock:  # many poster requests arrive at once; build the map only once
+def metadata_by_path(max_age: int = 600, wait: bool = True) -> dict[str, dict[str, Any]]:
+    """Map local file path -> what Plex matched it to. Cached for a few minutes.
+
+    wait=False (posters): never wait for Plex. A stale map is returned right away and refreshed in the
+    background; before the first map exists, an empty one is returned and NotReady is raised."""
+    fresh = time.time() - _cache["at"] < max_age and _cache["map"]
+    if fresh:
+        return _cache["map"]
+    if not wait:
+        refresh_metadata_soon()
+        if not _cache["map"]:
+            raise NotReady("Still loading the list of files from Plex")
+        return _cache["map"]
+    with _cache_lock:  # build the map only once, even with many callers
         if time.time() - _cache["at"] < max_age and _cache["map"]:
             return _cache["map"]
         if time.time() - _cache["failed_at"] < 120:
-            return _cache["map"]  # Plex failed a moment ago; don't hammer it from every poster request
+            return _cache["map"]  # Plex failed a moment ago; don't hammer it
         return _build_metadata()
+
+
+class NotReady(Exception):
+    """The Plex file list is still loading; try again shortly."""
+
+
+_refreshing = threading.Lock()
+
+
+def refresh_metadata_soon() -> None:
+    """Rebuild the Plex file list in the background (once at a time)."""
+    if time.time() - _cache["failed_at"] < 120 or not _refreshing.acquire(blocking=False):
+        return
+
+    def run():
+        try:
+            with _cache_lock:
+                _build_metadata()
+        except Exception as e:
+            log.warning("Refreshing the Plex file list failed: %s", e)
+        finally:
+            _refreshing.release()
+    threading.Thread(target=run, daemon=True, name="plex-list").start()
 
 
 def _build_metadata() -> dict[str, dict[str, Any]]:
@@ -376,11 +410,24 @@ def suggest_mapping(plex_paths: list[str], local_paths: list[str], s: config.Set
     return {"plex": plex_prefix, "local": local_prefix, "files": count}
 
 
-def fetch_image(path: str) -> bytes:
-    """Download an image (such as a poster) from Plex."""
+_image_slots = threading.Semaphore(4)  # don't hit Plex with dozens of image downloads at once
+
+
+def fetch_image(path: str, width: int = 0, height: int = 0) -> bytes:
+    """Download an image (such as a poster) from Plex. With a size, Plex scales it first (much smaller)."""
+    if width and height and path.startswith("/"):
+        try:
+            return _fetch("/photo/:/transcode", width=width, height=height, minSize=1, upscale=0, url=path)
+        except PlexError:
+            pass  # older servers or odd images: fall back to the original
+    return _fetch(path)
+
+
+def _fetch(path: str, **params) -> bytes:
     c, _ = _client()
     try:
-        r = c.get(path)
+        with _image_slots:
+            r = c.get(path, params=params or None)
     except httpx.HTTPError as e:
         raise PlexError(f"Can't reach Plex: {e}") from e
     finally:

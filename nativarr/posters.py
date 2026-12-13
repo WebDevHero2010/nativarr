@@ -79,9 +79,12 @@ def get(file_id: int) -> bytes | None:
     source = None
     if plex.configured():
         try:
-            meta = plex.metadata_by_path().get(f["path"])
+            meta = plex.metadata_by_path(wait=False).get(f["path"])
             if meta and meta.get("thumb"):
                 source = ("plex", meta["thumb"])
+        except plex.NotReady:
+            if not find_local(f["path"], f["library"], f["kind"]):
+                raise  # the page tries again in a moment
         except plex.PlexError:
             pass
     # 2. Artwork saved next to the files.
@@ -102,7 +105,7 @@ def get(file_id: int) -> bytes | None:
             return cached.read_bytes()
         try:
             if source[0] == "plex":
-                raw = plex.fetch_image(source[1])
+                raw = plex.fetch_image(source[1], WIDTH * 2, HEIGHT * 2)
             else:
                 with open(source[1].rsplit(":", 1)[0], "rb") as fh:
                     raw = fh.read()

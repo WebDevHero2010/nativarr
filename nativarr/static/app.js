@@ -424,7 +424,19 @@ $$("#lib-view button").forEach((b) => b.addEventListener("click", () => {
   libView = b.dataset.v; page = 0; if (libView === "groups") groupFilter = null; loadFiles();
 }));
 function posterImg(id) {
-  return `<img src="/api/poster/${id}" alt="" loading="lazy" decoding="async" onerror="this.remove()">`;
+  return `<img src="/api/poster/${id}" alt="" loading="lazy" decoding="async" onerror="posterRetry(this)">`;
+}
+// A poster can fail while Plex's file list is (re)loading or Plex is busy: try again a few times, waiting a
+// little longer each time, before leaving the placeholder.
+function posterRetry(img) {
+  const n = +(img.dataset.tries || 0);
+  if (n >= 4) { img.remove(); return; }
+  img.dataset.tries = n + 1;
+  setTimeout(() => {
+    if (!img.isConnected) return;
+    const base = img.src.split("?")[0];
+    img.src = `${base}?r=${n + 1}`;
+  }, [1500, 4000, 10000, 25000][n]);
 }
 function toggleSel(c) { c.checked ? selected.set(+c.value, { savings: +c.dataset.savings, codec: c.dataset.codec, fix: c.dataset.fix, needs: c.dataset.needs }) : selected.delete(+c.value); }
 const DOABLE = ["fix_level", "reencode", "convert"];

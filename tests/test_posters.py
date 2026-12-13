@@ -54,10 +54,45 @@ def test_plex_poster(env, monkeypatch):
     video = make_video(movies / "BR (2017)" / "BR (2017).mkv")
     fid = add_file(video, movies, "movies")
     config.save(config.Settings(plex_url="http://plex:32400", plex_token="t"))
-    monkeypatch.setattr(plex, "metadata_by_path", lambda: {str(video): {"thumb": "/library/metadata/5/thumb/1"}})
+    monkeypatch.setattr(plex, "metadata_by_path", lambda **kw: {str(video): {"thumb": "/library/metadata/5/thumb/1"}})
     buf = io.BytesIO()
     Image.new("RGB", (600, 900), (1, 2, 3)).save(buf, "PNG")
     calls = []
-    monkeypatch.setattr(plex, "fetch_image", lambda p: calls.append(p) or buf.getvalue())
+    monkeypatch.setattr(plex, "fetch_image", lambda p, w=0, h=0: calls.append((p, w, h)) or buf.getvalue())
     assert Image.open(io.BytesIO(posters.get(fid))).size == (120, 180)
-    assert calls == ["/library/metadata/5/thumb/1"]
+    assert calls == [("/library/metadata/5/thumb/1", 240, 360)]   # asks Plex for a small copy
+
+
+def test_poster_while_plex_list_loads(env, monkeypatch):
+    """Posters never wait for Plex's file list: the page is told to try again shortly instead."""
+    from fastapi.testclient import TestClient
+    from nativarr import main, plex
+    movies = env / "media" / "Movies"
+    video = make_video(movies / "Wait (2001)" / "Wait (2001).mkv")
+    fid = add_file(video, movies, "movies")
+    config.save(config.Settings(plex_url="http://plex:32400", plex_token="t"))
+    plex.clear_cache()
+    started = []
+    monkeypatch.setattr(plex, "refresh_metadata_soon", lambda: started.append(1))
+    c = TestClient(main.app)
+    r = c.get(f"/api/poster/{fid}")
+    assert r.status_code == 503 and r.headers["retry-after"] == "3" and started   # loading in the background
+    # Once the list exists (even if stale), answers come right away; no artwork -> transparent pixel.
+    plex._cache.update(map={"/elsewhere.mkv": {}}, at=0.0)
+    r = c.get(f"/api/poster/{fid}")
+    assert r.status_code == 200 and r.headers["content-type"] == "image/gif"
+
+
+def test_small_copy_from_plex_with_fallback(env, monkeypatch):
+    from nativarr import plex
+    got = []
+
+    def fake(path, **params):
+        got.append((path, params))
+        if params:
+            raise plex.PlexError("Plex returned 400")
+        return b"original"
+    monkeypatch.setattr(plex, "_fetch", fake)
+    assert plex.fetch_image("/library/metadata/5/thumb/1", 240, 360) == b"original"
+    assert got[0][0] == "/photo/:/transcode" and got[0][1]["url"] == "/library/metadata/5/thumb/1"
+    assert got[1] == ("/library/metadata/5/thumb/1", {})
