@@ -554,15 +554,15 @@ def finalize(job: dict[str, Any], src: str, info: dict, produced: str, s: config
         db.execute("UPDATE jobs SET message=? WHERE id=?", ("Checking picture quality", jid))
         q = quality.compare(FFMPEG, src, produced, info)
         if q:
-            db.execute("UPDATE jobs SET quality=? WHERE id=?", (q["label"], jid))
+            db.execute("UPDATE jobs SET quality=? WHERE id=?", (f"{q['label']} ({q['detail']})", jid))
             if s.quality_check == "keep" and not quality.passes(q, s.quality_min):
                 _cleanup(produced)
                 if not fix:
                     db.execute("UPDATE files SET no_convert=1, savings=0 WHERE id=?", (job["file_id"],))
                     scanner.reanalyze_all()
                 worst = f"VMAF {q['worst']:.0f}" if q["method"] == "vmaf" else f"SSIM {q['worst']:.3f}"
-                return finish("skipped", f"Picture quality dropped too much ({worst} in the worst sample), "
-                                         "so the original was kept", new_size)
+                return finish("skipped", f"Picture quality dropped too much ({worst} in the worst sample; "
+                                         f"{q['detail']}), so the original was kept", new_size)
 
     try:
         final = replace_original(src, produced, s, staged=staged)
