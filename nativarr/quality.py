@@ -5,6 +5,7 @@ Rough guide for VMAF: 93+ looks the same to most people, 85-93 minor differences
 from __future__ import annotations
 
 import logging
+import os
 import re
 import subprocess
 
@@ -85,7 +86,11 @@ def _measure(ffmpeg: str, kind: str, graph: str, original: str, converted: str, 
 
 
 def compare(ffmpeg: str, original: str, converted: str, info: dict) -> dict | None:
-    """Score the converted file against the original. None if it couldn't be measured."""
+    """Score the converted file against the original. None if it couldn't be measured.
+    Uses NATIVARR_QUALITY_FFMPEG (the Docker image's VMAF-capable build) when it's there."""
+    extra = os.environ.get("NATIVARR_QUALITY_FFMPEG")
+    if extra and os.path.exists(extra) and method(extra) == "vmaf":
+        ffmpeg = extra
     kind = method(ffmpeg)
     v = (info.get("video") or [{}])[0]
     graph = _graph(kind, v.get("height") or 0, (v.get("bit_depth") or 8) > 8)

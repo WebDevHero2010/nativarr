@@ -260,3 +260,16 @@ def test_quality_check_realigns_samples(tmp_path):
                     "-c:v", "libx264", "-crf", "16", str(shifted)], check=True)
     q = quality.compare("ffmpeg", str(ref), str(shifted), probe.probe(str(ref)))
     assert q["worst"] > 0.98 and "re-aligned" in q["detail"], q
+
+
+@pytest.mark.skipif(not os.environ.get("NATIVARR_QUALITY_FFMPEG"), reason="only in the Docker image")
+def test_image_quality_check_uses_vmaf(tmp_path):
+    import subprocess
+    from nativarr import converter, probe, quality
+    ref, enc = tmp_path / "ref.mkv", tmp_path / "enc.mkv"
+    subprocess.run([converter.FFMPEG, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=8",
+                    "-c:v", "libx264", "-crf", "16", str(ref)], check=True)
+    subprocess.run([converter.FFMPEG, "-v", "error", "-i", str(ref), "-c:v", "libx265", "-crf", "20",
+                    "-x265-params", "log-level=error", str(enc)], check=True)
+    q = quality.compare(converter.FFMPEG, str(ref), str(enc), probe.probe(str(ref)))
+    assert q["method"] == "vmaf" and q["label"].startswith("VMAF") and q["worst"] > 85, q

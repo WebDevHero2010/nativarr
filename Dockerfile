@@ -20,8 +20,23 @@ RUN apt-get update \
  && (apt-get update || (sleep 60 && apt-get update)) \
  && (apt-get install -y --no-install-recommends jellyfin-ffmpeg7 || apt-get install -y --no-install-recommends jellyfin-ffmpeg) \
  && "$NATIVARR_FFMPEG" -hide_banner -version | head -1 \
- && apt-get purge -y curl gnupg && apt-get autoremove -y \
+ && apt-get purge -y gnupg && apt-get autoremove -y \
  && rm -rf /var/lib/apt/lists/*
+
+# A second, static ffmpeg used only for the picture quality check: Jellyfin's build lacks VMAF (Netflix's
+# perceptual quality score), and SSIM alone judges grainy film far too harshly.
+ARG TARGETARCH
+ENV NATIVARR_QUALITY_FFMPEG=/opt/vmaf-ffmpeg/ffmpeg
+RUN set -eux; \
+    apt-get update; apt-get install -y --no-install-recommends xz-utils; \
+    arch=$([ "$TARGETARCH" = "arm64" ] && echo linuxarm64 || echo linux64); \
+    curl -fsSL --retry 8 --retry-all-errors --retry-delay 15 -o /tmp/ff.tar.xz \
+      "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-${arch}-gpl.tar.xz"; \
+    mkdir -p /opt/vmaf-ffmpeg /tmp/ff; tar -xJf /tmp/ff.tar.xz -C /tmp/ff --strip-components=1; \
+    cp /tmp/ff/bin/ffmpeg /opt/vmaf-ffmpeg/ffmpeg; cp /tmp/ff/LICENSE.txt /opt/vmaf-ffmpeg/ 2>/dev/null || true; \
+    rm -rf /tmp/ff /tmp/ff.tar.xz; \
+    /opt/vmaf-ffmpeg/ffmpeg -hide_banner -filters | grep -q libvmaf; \
+    apt-get purge -y curl xz-utils; apt-get autoremove -y; rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 COPY requirements.txt .
