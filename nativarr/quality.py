@@ -43,13 +43,17 @@ def samples(duration: float) -> list[tuple[float, float]]:
     return [(round(duration * f, 2), SAMPLE_SECONDS) for f in SAMPLE_AT]
 
 
-def _graph(kind: str, height: int, ten_bit: bool) -> str:
+def _graph(kind: str, height: int, ten_bit: bool, skip: int = 0) -> str:
+    """The comparison filter. skip: frames to drop from the start of the original's window, so both line up."""
     fmt = "yuv420p10le" if ten_bit else "yuv420p"
     # Compare at 1080p at most: faster on a NAS, and what the VMAF model is made for.
     scale = ",scale=-2:1080:flags=bicubic" if height > 1080 else ""
     prep = f"format={fmt}{scale},setpts=PTS-STARTPTS"
-    metric = "libvmaf=n_threads=4:n_subsample=2" if kind == "vmaf" else "ssim"
-    return f"[0:v]{prep}[d];[1:v]{prep}[r];[d][r]{metric}"
+    trim = f"trim=start_frame={skip}," if skip else ""
+    # shortest=1: the original's window is longer than the sample; stop when the sample ends instead of
+    # comparing its last frame with the rest of the window.
+    metric = "libvmaf=n_threads=4:n_subsample=2:shortest=1" if kind == "vmaf" else "ssim=shortest=1"
+    return f"[0:v]{prep}[d];[1:v]{trim}{prep}[r];[d][r]{metric}"
 
 
 def _parse(kind: str, text: str) -> float | None:
@@ -60,21 +64,53 @@ def _parse(kind: str, text: str) -> float | None:
     return float(m[-1]) if m else None
 
 
-# A sample scoring below this gets re-measured with the original shifted by a few frames: some files (VC-1
-# and MPEG-2 in MKV especially) have timestamps that make "the same moment" land a frame or two apart, and
-# comparing every frame with its neighbour looks like heavy damage even when the encode is perfect.
-SUSPECT = {"vmaf": 90.0, "ssim": 0.97}
-SHIFTS = (1, -1, 2, -2, 3, -3)  # frames
+# Finding the same moment in both files. Timestamps can't be trusted for that: VC-1 and MPEG-2 in MKV often
+# make a jump to "the same time" land frames or even seconds apart in the original, and comparing different
+# moments looks like heavy damage when the encode is fine. So for each sample Nativarr decodes a window of
+# the original around the sample, makes tiny greyscale thumbnails of both, and finds where they match.
+WINDOW = 5.0                 # seconds of the original searched either side of each sample
+THUMB = (16, 9)              # thumbnail size used for matching
+MATCH_FRAMES = 48            # converted frames used to find the match
+
+
+def _thumbs(ffmpeg: str, path: str, start: float, length: float) -> list[bytes]:
+    w, h = THUMB
+    cmd = [ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-ss", f"{start:.3f}", "-t", f"{length:.3f}",
+           "-i", path, "-map", "0:v:0", "-vf", f"scale={w}:{h}:flags=area,format=gray", "-fps_mode", "passthrough",
+           "-f", "rawvideo", "-"]
+    try:
+        out = subprocess.run(cmd, capture_output=True, timeout=900, creationflags=NO_WINDOW).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    size = w * h
+    return [out[i:i + size] for i in range(0, len(out) - size + 1, size)]
+
+
+def best_offset(dist: list[bytes], ref: list[bytes]) -> tuple[int, float]:
+    """The frame in ref where dist's frames match best, and how far apart they still are (0 = identical)."""
+    probe = dist[:MATCH_FRAMES]
+    if not probe or len(ref) < len(probe):
+        return 0, float("inf")
+    best, best_cost = 0, float("inf")
+    for k in range(len(ref) - len(probe) + 1):
+        cost = 0
+        for a, b in zip(probe, ref[k:k + len(probe)]):
+            cost += sum(abs(x - y) for x, y in zip(a, b))
+            if cost >= best_cost:
+                break
+        if cost < best_cost:
+            best, best_cost = k, cost
+    return best, best_cost / (len(probe) * len(probe[0]))
 
 
 def _measure(ffmpeg: str, kind: str, graph: str, original: str, converted: str, start: float, length: float,
-             shift: float = 0.0) -> float | None:
+             ref_start: float, ref_length: float) -> float | None:
     cmd = [ffmpeg, "-hide_banner", "-nostdin", "-nostats",
            "-ss", f"{start:.3f}", "-t", f"{length:.3f}", "-i", converted,
-           "-ss", f"{max(0.0, start + shift):.3f}", "-t", f"{length:.3f}", "-i", original,
+           "-ss", f"{ref_start:.3f}", "-t", f"{ref_length:.3f}", "-i", original,
            "-lavfi", graph, "-an", "-sn", "-f", "null", "-"]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=900,
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=1800,
                            creationflags=NO_WINDOW)
     except (OSError, subprocess.TimeoutExpired) as e:
         log.warning("Quality check failed: %s", e)
@@ -93,35 +129,33 @@ def compare(ffmpeg: str, original: str, converted: str, info: dict) -> dict | No
         ffmpeg = extra
     kind = method(ffmpeg)
     v = (info.get("video") or [{}])[0]
-    graph = _graph(kind, v.get("height") or 0, (v.get("bit_depth") or 8) > 8)
-    frame = 1.0 / float(v.get("fps") or 24)
-    scores, shifted, offset = [], 0, 0
+    height, ten_bit = v.get("height") or 0, (v.get("bit_depth") or 8) > 8
+    fps = float(v.get("fps") or 24)
+    scores, offsets = [], []
     for start, length in samples(float(info.get("duration") or 0)):
-        # An offset found on one sample usually holds for the whole file, so start from it.
-        score = _measure(ffmpeg, kind, graph, original, converted, start, length, offset * frame)
+        ref_start = max(0.0, start - WINDOW)
+        ref_length = length + (start - ref_start) + WINDOW
+        skip = round((start - ref_start) * fps)  # where the sample should be if timestamps were right
+        dist_t, ref_t = _thumbs(ffmpeg, converted, start, length), _thumbs(ffmpeg, original, ref_start, ref_length)
+        if dist_t and ref_t:
+            found, _ = best_offset(dist_t, ref_t)
+            skip = found
+        offsets.append(skip - round((start - ref_start) * fps))
+        score = _measure(ffmpeg, kind, _graph(kind, height, ten_bit, skip), original, converted,
+                         start, length, ref_start, ref_length)
         if score is None:
             return None
-        if score < SUSPECT[kind]:
-            best = offset
-            for k in (0, *SHIFTS):  # look for a better-aligned match
-                if k == offset:
-                    continue
-                other = _measure(ffmpeg, kind, graph, original, converted, start, length, k * frame)
-                if other is not None and other > score:
-                    score, best = other, k
-                if score >= SUSPECT[kind]:
-                    break  # good enough: no need to try the rest
-            offset = best
-        if offset:
-            shifted += 1
-            log.info("Quality sample at %.0fs lined up %+d frame(s) off", start, offset)
         scores.append(score)
     worst, avg = min(scores), sum(scores) / len(scores)
     fmt = (lambda x: f"{x:.1f}") if kind == "vmaf" else (lambda x: f"{x:.3f}")
-    label = f"{'VMAF' if kind == 'vmaf' else 'SSIM'} {fmt(avg)}"
-    return {"method": kind, "score": round(avg, 4), "worst": round(worst, 4), "label": label,
-            "samples": len(scores), "each": [round(x, 4) for x in scores],
-            "detail": "samples " + ", ".join(fmt(x) for x in scores) + (" (re-aligned)" if shifted else "")}
+    moved = [o for o in offsets if o]
+    note = (" (lined up by " + ", ".join(f"{o:+d}" for o in offsets) + " frames)") if moved else ""
+    if moved:
+        log.info("Quality samples lined up by %s frames", offsets)
+    return {"method": kind, "score": round(avg, 4), "worst": round(worst, 4),
+            "label": f"{'VMAF' if kind == 'vmaf' else 'SSIM'} {fmt(avg)}", "samples": len(scores),
+            "each": [round(x, 4) for x in scores], "offsets": offsets,
+            "detail": "samples " + ", ".join(fmt(x) for x in scores) + note}
 
 
 def passes(result: dict, vmaf_min: float) -> bool:

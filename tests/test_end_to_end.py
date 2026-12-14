@@ -258,11 +258,12 @@ def test_quality_check_realigns_samples(tmp_path):
     ff = converter.FFMPEG
     subprocess.run([ff, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=40",
                     "-c:v", "libx264", "-crf", "18", str(ref)], check=True)
-    subprocess.run([ff, "-v", "error", "-i", str(ref), "-vf", "trim=start_frame=1,setpts=PTS-STARTPTS",
+    # 37 frames (about 1.5 s) apart, like a VC-1 file whose timestamps send the jump to the wrong moment.
+    subprocess.run([ff, "-v", "error", "-i", str(ref), "-vf", "trim=start_frame=37,setpts=PTS-STARTPTS",
                     "-c:v", "libx264", "-crf", "16", str(shifted)], check=True)
     q = quality.compare(ff, str(ref), str(shifted), probe.probe(str(ref)))
     good = 90 if q["method"] == "vmaf" else 0.98
-    assert q["worst"] > good and "re-aligned" in q["detail"], q
+    assert q["worst"] > good and q["offsets"] == [37, 37, 37], q
 
 
 @pytest.mark.skipif(not os.environ.get("NATIVARR_QUALITY_FFMPEG"), reason="only in the Docker image")
