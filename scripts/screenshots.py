@@ -261,7 +261,16 @@ def seed() -> dict:
                           int(new_gb * GB) if new_gb else None, message, now - age, now - age,
                           now - age if status not in ("queued", "running") else None, kind, worker))
         return jid
-    job("Harborlight 1", "done", 2.31, 0.94, message="Saved", age=7200, worker=wid)
+    h1 = job("Harborlight 1", "done", 2.31, 0.94, message="Saved 1.4 GB (59%) · Plex was asked to re-read it",
+             age=7200, worker=wid)
+    for dt, level, text in [(7900, "info", "Queued: convert to HEVC"), (7890, "info", "Sent to Den Laptop"),
+                            (7420, "info", "Den Laptop finished encoding with NVIDIA NVENC and copied the result next to the original"),
+                            (7415, "info", "Checking the result (readable, HEVC, same length and tracks)"),
+                            (7300, "info", "Picture quality: VMAF 95.8 (samples 96.1, 95.2, 96.0); minimum 85 (VMAF scale)"),
+                            (7298, "info", "Replaced the original: Harborlight (2019) - s01e01 - Arrival.mkv"),
+                            (7297, "info", "Done: Saved 1.4 GB (59%)"),
+                            (7265, "info", "Plex was asked to re-read it")]:
+        db.execute("INSERT INTO job_events (job_id, at, level, text) VALUES (?,?,?,?)", (h1, now - dt, level, text))
     job("Harborlight 2", "done", 2.27, 0.89, message="Saved", age=5400, worker=wid)
     job("Neon Harbor", "done", 52.4, 52.39, kind="repair", encoder="copy (repair)",
         message="Repaired: stream headers rebuilt, nothing re-encoded", age=3000)
@@ -371,6 +380,11 @@ async def capture(ids: dict) -> None:
         await tab("convert")
         await page.set_viewport_size({"width": 1280, "height": 900})
         await shot("convert")
+        await page.click(f'#job-table tr.jobrow:has-text("Arrival")')
+        await page.wait_for_timeout(800)
+        await page.set_viewport_size({"width": 1280, "height": 1300})
+        await shot("timeline")
+        await page.set_viewport_size({"width": 1280, "height": 900})
         await page.click("#add-worker-btn")
         await page.wait_for_timeout(800)
         await page.set_viewport_size({"width": 1280, "height": 1000})

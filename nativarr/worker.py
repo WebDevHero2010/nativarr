@@ -305,6 +305,7 @@ class Worker:
             result = self._retry(lambda: self.server.call("complete", job_id=jid, encoder=encoder))
             self._set("idle", f"{name}: {result.get('message') or result.get('status')}", progress=None)
             self.state["last"] = {"name": name, "status": result.get("status"), "message": result.get("message")}
+            self._remove(str(tmp))  # the NAS has its copy; free the temp space before the next job
         except Cancelled as e:
             self._remove(staged)
             if self.stop_event.is_set():  # we're quitting: hand the job back so it doesn't wait for the lease

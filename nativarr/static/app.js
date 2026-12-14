@@ -697,18 +697,32 @@ function jobResult(j) {
   return msg;
 }
 let jobsLoading = false;
+const openJobs = new Set();
+async function loadTimeline(id) {
+  const el = $(`#tl-${id}`);
+  if (!el) return;
+  const ev = await api(`/api/jobs/${id}/events`);
+  el.innerHTML = ev.length ? ev.map((e) => `<div class="tl ${e.level}"><span class="when">${new Date(e.at * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" })}</span><span>${esc(e.text).replace(/\n/g, "<br>")}</span></div>`).join("")
+    : `<span class="muted">No timeline for this job (it ran before Nativarr 0.7.6).</span>`;
+}
 async function loadJobs(quiet) {
   if (jobsLoading) return; jobsLoading = true;
   try {
     const jobs = await api("/api/jobs");
-    $("#job-table tbody").innerHTML = jobs.map((j) => `<tr>
-      <td class="name"><div class="f">${esc(j.path.split("/").pop())}</div><div class="d">${{ repair: "Repair (no re-encode)", fix: "Re-encode for direct play" }[j.kind] || "Convert to HEVC"}${j.worker_name && j.status !== "queued" ? ` · on ${esc(j.worker_name)}` : ""}${j.origin === "auto" ? " · automatic (new file)" : ""}</div></td>
+    $("#job-table tbody").innerHTML = jobs.map((j) => `<tr class="jobrow" data-jid="${j.id}" title="Click for this job's timeline">
+      <td class="name"><div class="f">${openJobs.has(j.id) ? "▾" : "▸"} ${esc(j.path.split("/").pop())}</div><div class="d">${{ repair: "Repair (no re-encode)", fix: "Re-encode for direct play" }[j.kind] || "Convert to HEVC"}${j.worker_name && j.status !== "queued" ? ` · on ${esc(j.worker_name)}` : ""}${j.origin === "auto" ? " · automatic (new file)" : ""}</div></td>
       <td>${(j.status === "running" && (j.message || "").startsWith("Paused")) ? `<span class="pill warning">paused</span>` : `<span class="pill ${j.status}">${j.status}</span>`}</td>
       <td>${j.status === "running" ? `<div class="bar"><div style="width:${j.progress}%"></div></div><span class="muted">${j.progress.toFixed(0)}%</span>` : ""}</td>
       <td>${jobResult(j)}</td>
-      <td>${j.status === "queued" || j.status === "running" ? `<button class="small cancel" data-id="${j.id}">Cancel</button>` : ""}</td></tr>`).join("")
+      <td>${j.status === "queued" || j.status === "running" ? `<button class="small cancel" data-id="${j.id}">Cancel</button>` : ""}</td></tr>
+      ${openJobs.has(j.id) ? `<tr class="timeline-row"><td colspan="5"><div class="timeline" id="tl-${j.id}"><span class="muted">Loading…</span></div></td></tr>` : ""}`).join("")
       || `<tr><td colspan="5" class="muted">The queue is empty. Pick files in Library, or queue every candidate above.</td></tr>`;
-    $$("#job-table .cancel").forEach((b) => b.addEventListener("click", () => run(async () => { await api(`/api/jobs/${b.dataset.id}/cancel`, { method: "POST" }); loadJobs(); })));
+    $$("#job-table .cancel").forEach((b) => b.addEventListener("click", (e) => run(async () => { e.stopPropagation(); await api(`/api/jobs/${b.dataset.id}/cancel`, { method: "POST" }); loadJobs(); })));
+    $$("#job-table .jobrow").forEach((r) => r.addEventListener("click", (e) => {
+      if (e.target.closest("button")) return;
+      const id = +r.dataset.jid; openJobs.has(id) ? openJobs.delete(id) : openJobs.add(id); loadJobs(true);
+    }));
+    openJobs.forEach((id) => loadTimeline(id));
     if (!quiet) pollStatus();
   } finally { jobsLoading = false; }
 }
@@ -820,7 +834,17 @@ function mapLine(m = { plex: "", local: "" }) {
   $(".rm", div).addEventListener("click", () => div.remove());
   $("#maps").appendChild(div);
 }
+async function loadLog() {
+  const items = await api("/api/log?" + new URLSearchParams({ level: $("#log-level").value, q: $("#log-q").value, limit: 300 }));
+  $("#log-list").innerHTML = items.map((x) => `<div class="tl ${x.level}"><span class="when">${new Date(x.at * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" })}</span><span><b>${esc(x.source)}</b> ${esc(x.text).replace(/\n/g, "<br>")}</span></div>`).join("")
+    || `<span class="muted">Nothing logged at this level since Nativarr started.</span>`;
+}
+$("#log-refresh").addEventListener("click", () => run(loadLog));
+$("#log-level").addEventListener("change", () => run(loadLog));
+let logTimer;
+$("#log-q").addEventListener("input", () => { clearTimeout(logTimer); logTimer = setTimeout(() => run(loadLog), 300); });
 async function loadSettings() {
+  loadLog();
   const [s, profiles, st] = await Promise.all([api("/api/settings"), api("/api/profiles"), api("/api/status")]);
   settings = s;
   $("#profile-select").innerHTML = profiles.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("");

@@ -179,7 +179,7 @@ def claim(wid: str) -> dict[str, Any]:
                 continue  # the NAS's own queue took it a moment ago
             _remove_staged(job["id"], src)  # leftovers from an earlier attempt
             _touch(wid, f"Converting {os.path.basename(src)}", job["id"])
-            log.info("Job %s (%s) sent to worker %s", job["id"], src, w["name"])
+            converter.event(job["id"], f"Sent to {w['name']}")
             return {"job": {"id": job["id"], "path": src, "staged_name": staged_name(job["id"], src),
                             "kind": job["kind"] or "convert", "max_growth": converter.FIX_MAX_GROWTH,
                             "quality": s.quality, "min_savings_percent": s.min_savings_percent,
@@ -204,6 +204,7 @@ def progress(wid: str, job_id: int, pct: float | None, message: str | None, enco
         return {"action": "cancel", "reason": "The NAS took this job back (cancelled, or the worker was gone too long)"}
     if job_id in converter._cancel:
         converter._cancel.discard(job_id)
+        converter.event(job_id, f"Cancelled; {w['name']} was told to stop")
         db.execute("UPDATE jobs SET status='cancelled', finished_at=?, progress=0, message=NULL WHERE id=?",
                    (db.now(), job_id))
         _remove_staged(job_id, job["path"])
@@ -240,7 +241,10 @@ def progress(wid: str, job_id: int, pct: float | None, message: str | None, enco
 
 
 def complete(wid: str, job_id: int, encoder: str | None = None) -> dict[str, Any]:
-    """The worker has written its result next to the original. Check it and swap it in."""
+    """The worker has written its result next to the original. The NAS checks it and swaps it in, in the
+    background: the quality check on a long movie can take many minutes on a NAS, and the worker shouldn't
+    sit waiting (and look gone) meanwhile. While the NAS checks, the job has no lease, so it isn't taken
+    back from the worker."""
     w = _worker(wid)
     job = _own_job(wid, job_id)
     if not job:
@@ -248,23 +252,40 @@ def complete(wid: str, job_id: int, encoder: str | None = None) -> dict[str, Any
     src = job["path"]
     produced = staged_path(job_id, src)
     if not os.path.exists(produced):
-        db.execute("UPDATE jobs SET status='failed', message=?, finished_at=?, progress=0 WHERE id=?",
-                   (f"{w['name']} finished, but its file didn't reach the NAS", db.now(), job_id))
+        db.execute("UPDATE jobs SET status='failed', message=?, finished_at=?, progress=0, lease_until=NULL "
+                   "WHERE id=?", (f"{w['name']} finished, but its file didn't reach the NAS", db.now(), job_id))
         _touch(wid, "Waiting for work", None)
         return {"status": "failed", "message": "The finished file wasn't found next to the original on the NAS"}
-    db.execute("UPDATE jobs SET message=?, progress=99.9, encoder=COALESCE(?, encoder), lease_until=? WHERE id=?",
-               ("Checking the result", encoder, db.now() + LEASE_SECONDS, job_id))
+    # Claim the check once, even if the worker sends "complete" twice (a retry after a network hiccup).
+    started = db.execute("UPDATE jobs SET message=?, progress=99.9, encoder=COALESCE(?, encoder), lease_until=NULL "
+                         "WHERE id=? AND status='running' AND worker=? AND lease_until IS NOT NULL",
+                         ("Checking the result on the NAS", encoder, job_id, wid))
+    _touch(wid, "Waiting for work", None)
+    if started:
+        converter.event(job_id, f"{w['name']} finished encoding" + (f" with {converter.ENCODER_NAMES.get(encoder, encoder)}" if encoder else "")
+                        + " and copied the result next to the original")
+        threading.Thread(target=_finish_remote, args=(dict(job), w, wid, produced), daemon=True,
+                         name=f"check-{job_id}").start()
+    return {"status": "checking", "message": "Sent back; the NAS is checking it before it replaces the original"}
+
+
+def _finish_remote(job: dict[str, Any], w: dict[str, Any], wid: str, produced: str) -> None:
+    job_id, src = job["id"], job["path"]
     s = config.load()
     result: dict[str, Any] = {}
 
     def finish(status: str, message: str = "", new_size: int | None = None):
+        if status == "failed":
+            message = (message or "").strip() or "Checking the result failed without an error message"
+        converter.event(job_id, f"{status.capitalize()}{': ' + message if message else ''}",
+                        "error" if status == "failed" else "info")
         db.execute("UPDATE jobs SET status=?, message=?, new_size=?, finished_at=?, progress=?, lease_until=NULL "
                    "WHERE id=?", (status, message, new_size, db.now(), 100 if status == "done" else 0, job_id))
         result.update(status=status, message=message)
 
     try:
         info = probe.probe(src)
-        converter.finalize(dict(job), src, info, produced, s, False, finish, staged=True)
+        converter.finalize(job, src, info, produced, s, False, finish, staged=True)
     except probe.ProbeError as e:
         _remove_staged(job_id, src)
         finish("failed", f"Couldn't read the original anymore: {e}")
@@ -276,19 +297,18 @@ def complete(wid: str, job_id: int, encoder: str | None = None) -> dict[str, Any
         j = db.one("SELECT old_size, new_size FROM jobs WHERE id=?", (job_id,)) or {}
         saved = max(0, (j.get("old_size") or 0) - (j.get("new_size") or 0))
         db.execute("UPDATE workers SET done=done+1, saved=saved+? WHERE id=?", (saved, wid))
-    _touch(wid, "Waiting for work", None)
-    return result
 
 
 def too_big(wid: str, job_id: int, new_size: int) -> dict[str, Any]:
     """The worker's result wasn't small enough, so it was never sent. Same outcome as on the NAS."""
-    _worker(wid)
+    w_name = _worker(wid)["name"]
     job = _own_job(wid, job_id)
     if not job:
         raise WorkerError("The NAS took this job back")
     result: dict[str, Any] = {}
 
     def finish(status: str, message: str = "", size: int | None = None):
+        converter.event(job_id, f"{w_name} finished, but so it wasn't sent: {message}")
         db.execute("UPDATE jobs SET status=?, message=?, new_size=?, finished_at=?, progress=0, lease_until=NULL "
                    "WHERE id=?", (status, message, size, db.now(), job_id))
         result.update(status=status, message=message)
@@ -308,6 +328,7 @@ def fail(wid: str, job_id: int, message: str) -> dict[str, Any]:
     job = _own_job(wid, job_id)
     if job:
         _remove_staged(job_id, job["path"])
+        converter.event(job_id, f"{w['name']} reported a failure: {(message or 'ffmpeg failed')[:1500]}", "error")
         db.execute("UPDATE jobs SET status='failed', message=?, finished_at=?, progress=0, lease_until=NULL WHERE id=?",
                    (f"On {w['name']}: {(message or 'ffmpeg failed')[:600]}", db.now(), job_id))
     _touch(wid, "Waiting for work", None)
@@ -320,6 +341,7 @@ def release(wid: str, job_id: int) -> dict[str, Any]:
     job = _own_job(wid, job_id)
     if job:
         _remove_staged(job_id, job["path"])
+        converter.event(job_id, f"{w['name']} was closed, so the job went back in the queue")
         db.execute("UPDATE jobs SET status='queued', worker=NULL, lease_until=NULL, progress=0, started_at=NULL, "
                    "message=? WHERE id=?", (f"{w['name']} stopped, so this went back in the queue", job_id))
         converter._wake.set()
@@ -338,7 +360,8 @@ def reap() -> int:
                    "message=? WHERE id=? AND status='running'",
                    (f"{j['name'] or 'A worker'} stopped responding, so this went back in the queue", j["id"]))
         db.execute("UPDATE workers SET job_id=NULL WHERE job_id=?", (j["id"],))
-        log.warning("Job %s: worker %s stopped responding; back in the queue", j["id"], j["name"])
+        converter.event(j["id"], f"{j['name'] or 'The worker'} hadn't reported for {LEASE_SECONDS // 60} minutes, "
+                                 "so the job went back in the queue", "warning")
     if stale:
         converter._wake.set()
     return len(stale)

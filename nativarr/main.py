@@ -17,11 +17,12 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import (__version__, analyze, config, converter, db, headers, playback, plex, posters, probe, profiles,
-               remote, renamer, scanner, testclip, updates)
+               logbuf, remote, renamer, scanner, testclip, updates)
 
 logging.basicConfig(level=os.environ.get("NATIVARR_LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("nativarr")
+logbuf.install()
 
 STATIC = Path(__file__).parent / "static"
 USER = os.environ.get("NATIVARR_USERNAME", "")
@@ -649,6 +650,22 @@ def rename_undo(rid: int):
 
 # ---------------------------------------------------------------- convert queue
 
+@app.get("/api/log")
+def recent_log(level: str = "info", q: str = "", limit: int = 500):
+    return logbuf.recent(level, q, min(limit, 2000))
+
+
+@app.get("/api/log/download")
+def download_log():
+    return Response(logbuf.as_text(), media_type="text/plain",
+                    headers={"Content-Disposition": 'attachment; filename="nativarr-log.txt"'})
+
+
+@app.get("/api/jobs/{jid}/events")
+def job_events(jid: int):
+    return db.rows("SELECT at, level, text FROM job_events WHERE job_id=? ORDER BY id", (jid,))
+
+
 @app.get("/api/jobs")
 def jobs(limit: int = 200):
     return db.rows("SELECT jobs.*, workers.name AS worker_name FROM jobs LEFT JOIN workers ON workers.id=jobs.worker "
@@ -674,6 +691,7 @@ def cancel_job(jid: int):
 @app.delete("/api/jobs/finished")
 def clear_finished():
     db.execute("DELETE FROM jobs WHERE status IN ('done','failed','skipped','cancelled')")
+    db.execute("DELETE FROM job_events WHERE job_id NOT IN (SELECT id FROM jobs)")
     return {"ok": True}
 
 

@@ -270,6 +270,9 @@ def repair_commands(src: str, dst: str, info: dict, level: float | None = None) 
     return [cmd + ["-progress", "pipe:1", "-nostats", dst]]
 
 
+JOB_KINDS = {"convert": "convert to HEVC", "repair": "repair (no re-encode)", "fix": "re-encode for direct play"}
+
+
 def enqueue(file_ids: list[int], kind: str = "convert", origin: str | None = None) -> int:
     """kind: convert (shrink to HEVC), repair (rebuild headers), or fix (whatever makes the file direct play:
     a lossless level fix, a convert, or a re-encode that needn't be smaller)."""
@@ -294,8 +297,9 @@ def enqueue(file_ids: list[int], kind: str = "convert", origin: str | None = Non
                 continue
         if db.one("SELECT id FROM jobs WHERE file_id=? AND status IN ('queued','running')", (fid,)):
             continue
-        db.execute("INSERT INTO jobs (file_id, path, status, old_size, created_at, kind, origin) "
-                   "VALUES (?,?, 'queued', ?, ?, ?, ?)", (fid, f["path"], f["size"], db.now(), kind, origin))
+        new_id = db.execute("INSERT INTO jobs (file_id, path, status, old_size, created_at, kind, origin) "
+                            "VALUES (?,?, 'queued', ?, ?, ?, ?)", (fid, f["path"], f["size"], db.now(), kind, origin))
+        event(new_id, f"Queued: {JOB_KINDS.get(kind, kind)}" + (" (automatically, as a new file)" if origin == "auto" else ""))
         added += 1
     _wake.set()
     return added
@@ -305,6 +309,7 @@ def cancel(job_id: int) -> None:
     j = db.one("SELECT status, worker, path FROM jobs WHERE id=?", (job_id,))
     if not j:
         return
+    event(job_id, "Cancelled by you")
     if j["status"] == "running" and j["worker"]:
         # On a remote worker: stop it here; the worker hears about it at its next progress report.
         db.execute("UPDATE jobs SET status='cancelled', finished_at=?, progress=0, message=NULL, lease_until=NULL "
@@ -446,6 +451,19 @@ def ffmpeg_error(code: int, lines: list[str]) -> str:
     return f"ffmpeg stopped with exit code {code} and no error message"
 
 
+def event(job_id: int | None, text: str, level: str = "info") -> None:
+    """Add a line to a job's timeline (shown on the Convert page) and to the log."""
+    if not job_id:
+        return
+    getattr(log, "warning" if level == "warning" else "error" if level == "error" else "info")(
+        "Job %s: %s", job_id, text)
+    try:
+        db.execute("INSERT INTO job_events (job_id, at, level, text) VALUES (?,?,?,?)",
+                   (job_id, db.now(), level, text[:2000]))
+    except Exception:  # the timeline must never break a conversion
+        log.exception("Couldn't record a job event")
+
+
 CHECK_EVERY = 30.0          # seconds between checks for Plex streams, the schedule and workers
 _handoff: set[int] = set()   # NAS conversions stopped so a faster worker can take them
 HANDOFF_BEFORE = 75.0        # only hand over jobs that are less than this % done
@@ -517,7 +535,8 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
     def finish(status: str, message: str = "", new_size: int | None = None):
         if status == "failed":  # a failure must always say why
             message = (message or "").strip() or "Stopped without an error message; the container log has details"
-            log.warning("Job %s failed: %s", jid, message)
+        event(jid, f"{status.capitalize()}{': ' + message if message else ''}",
+              "error" if status == "failed" else "info")
         db.execute("UPDATE jobs SET status=?, message=?, new_size=?, finished_at=?, progress=? WHERE id=?",
                    (status, message, new_size, db.now(), 100 if status == "done" else 0, jid))
 
@@ -535,6 +554,9 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
     level = relabel_for(info, s) if repair else None
     encoder = "copy (repair)" if repair else choose_encoder(s)
     db.execute("UPDATE jobs SET encoder=? WHERE id=?", (encoder, jid))
+    event(jid, f"Started on the NAS with {ENCODER_NAMES.get(encoder, encoder)}"
+               + (f", level relabel to {level:g}" if level else ""))
+    t0 = time.time()
     config.CACHE_DIR.mkdir(parents=True, exist_ok=True)
     ext = os.path.splitext(src)[1].lower() if repair and os.path.splitext(src)[1].lower() in KEEP_EXTS else output_ext(src)
     tmp = str(config.CACHE_DIR / f"job-{jid}{ext}")
@@ -551,6 +573,7 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
             return finish("cancelled")
         if jid in _handoff:  # back in the queue for the worker
             _handoff.discard(jid)
+            event(jid, "A remote worker came online, so the NAS stopped and put this back in the queue for it")
             _cleanup(tmp)
             db.execute("UPDATE jobs SET status='queued', progress=0, started_at=NULL, message=? WHERE id=?",
                        ("Handed to a remote worker, which is faster", jid))
@@ -558,8 +581,9 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
             return
         if code == 0:
             ok = True
+            event(jid, f"Finished encoding in {_eta(time.time() - t0)}")
             break
-        log.warning("Attempt failed (%s), trying next method", err.splitlines()[-1:] or code)
+        event(jid, f"An encoding attempt failed, trying the next method: {err}", "warning")
     if not ok:
         _cleanup(tmp)
         return finish("failed", err or "ffmpeg failed")
@@ -572,6 +596,7 @@ def finalize(job: dict[str, Any], src: str, info: dict, produced: str, s: config
     """Check a finished encode and swap it in for the original. Used for local jobs and for results that a
     remote worker has written next to the original (staged=True: already in the right folder)."""
     jid = job["id"]
+    event(jid, "Checking the result (readable, HEVC, same length and tracks)")
     problem = _verify(info, produced)
     if problem:
         _cleanup(produced)
@@ -591,7 +616,10 @@ def finalize(job: dict[str, Any], src: str, info: dict, produced: str, s: config
         from . import quality
         db.execute("UPDATE jobs SET message=? WHERE id=?", ("Checking picture quality", jid))
         q = quality.compare(FFMPEG, src, produced, info)
+        if not q:
+            event(jid, "The picture quality couldn't be measured, so the check was skipped", "warning")
         if q:
+            event(jid, f"Picture quality: {q['label']} ({q['detail']}); minimum {s.quality_min} (VMAF scale)")
             db.execute("UPDATE jobs SET quality=? WHERE id=?", (f"{q['label']} ({q['detail']})", jid))
             if s.quality_check == "keep" and not quality.passes(q, s.quality_min):
                 _cleanup(produced)
@@ -608,6 +636,7 @@ def finalize(job: dict[str, Any], src: str, info: dict, produced: str, s: config
         _cleanup(produced)
         return finish("failed", f"Couldn't replace the original: {e}")
 
+    event(jid, f"Replaced the original: {os.path.basename(final)}")
     st = os.stat(final)
     db.execute("UPDATE files SET path=? WHERE id=?", (final, job["file_id"]))
     lib = next((lb for lb in s.libraries if final.startswith(lb.path.rstrip("/") + "/")), None)
@@ -627,6 +656,7 @@ def finalize(job: dict[str, Any], src: str, info: dict, produced: str, s: config
         finish("done", f"Saved {_human(old_size - new_size)} ({100 - new_size * 100 / old_size:.0f}%)", new_size)
     if s.refresh_plex_after_changes and plex.configured(s):
         def report(text: str, jid: int = jid) -> None:
+            event(jid, text)
             db.execute("UPDATE jobs SET message=COALESCE(message, '') || ? WHERE id=?", (" · " + text, jid))
         plex.after_change(src, final, lib.plex_section if lib else None, report)
 

@@ -187,3 +187,16 @@ button.danger:hover:not(:disabled) { border-color: var(--bad); background: #f851
 #group-table td.acts button { margin-left: 6px; }
 #rename-table tr.rgroup td { background: var(--panel2); padding-top: 8px; padding-bottom: 8px; }
 .fail-msg { font-size: 12px; color: var(--bad); max-width: 460px; overflow-wrap: anywhere; }
+
+/* job timelines and the log */
+.jobrow { cursor: pointer; }
+.timeline-row td { background: var(--panel2); }
+.timeline { font-size: 12.5px; line-height: 1.45; }
+.tl { display: grid; grid-template-columns: 150px 1fr; gap: 10px; padding: 3px 0; border-top: 1px solid var(--border); }
+.tl:first-child { border-top: 0; }
+.tl .when { color: var(--muted); white-space: nowrap; }
+.tl.warning span:last-child { color: var(--warn); }
+.tl.error span:last-child { color: var(--bad); }
+.log-list { max-height: 420px; overflow: auto; margin-top: 8px; }
+a.button { display: inline-block; text-decoration: none; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border); color: var(--text); background: var(--panel2); }
+a.button.small { padding: 3px 10px; font-size: 13px; }

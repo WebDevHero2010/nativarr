@@ -46,6 +46,17 @@ def _queue():
     return db.one("SELECT * FROM jobs")
 
 
+def _settled(timeout=30):
+    """Wait for the NAS's background check of a worker's result."""
+    from nativarr import db
+    for _ in range(int(timeout * 10)):
+        j = db.one("SELECT status, message FROM jobs ORDER BY id DESC LIMIT 1")
+        if not (j and j["status"] == "running" and (j["message"] or "").startswith("Checking")):
+            return j
+        time.sleep(0.1)
+    return j
+
+
 def _claim(w):
     w.hello()
     answer = w.server.call("claim")
@@ -71,6 +82,7 @@ def test_worker_converts_and_server_swaps_in(setup):
     job = _claim(w)
     assert db.one("SELECT status, worker FROM jobs")["worker"] == w.cfg.id
     w.run_job(job)
+    _settled()
     j = db.one("SELECT * FROM jobs")
     assert j["status"] == "done", j
     out = setup["movies"] / "Big (2019)" / "Big (2019).mp4"
@@ -157,6 +169,7 @@ def test_pause_from_nas_then_resume(setup):
     w.hooks = Watch()
     threading.Timer(1.0, lambda: converter.state.update(paused=False)).start()
     w.run_job(job)
+    _settled()
     assert "paused" in seen
     assert db.one("SELECT status FROM jobs")["status"] == "done"
 
@@ -268,6 +281,7 @@ def test_worker_takes_playback_fix_jobs(setup):
     job = _claim(w)
     assert job["kind"] == "fix"
     w.run_job(job)
+    _settled()
     j = db.one("SELECT * FROM jobs")
     assert j["status"] in ("done", "skipped") and j["kind"] == "fix", j
     if j["status"] == "done":
@@ -299,4 +313,59 @@ def test_nas_hands_running_conversion_to_worker(setup, monkeypatch):
     assert not list((setup["env"] / "cache").glob("job-*")) if (setup["env"] / "cache").exists() else True
     job = _claim(w)                             # and the worker takes it
     w.run_job(job)
+    assert _settled()["status"] == "done"
+
+
+def test_slow_check_on_nas_doesnt_lose_the_job(setup, monkeypatch):
+    """The NAS's check of a worker's result can take longer than the lease; the job must not be taken back."""
+    from nativarr import converter, db, remote
+    w = setup["worker"]
+    _queue()
+    job = _claim(w)
+    real = converter.finalize
+    gate = threading.Event()
+
+    def slow_finalize(*a, **kw):
+        gate.wait(10)  # "checking" for a long time
+        return real(*a, **kw)
+    monkeypatch.setattr(converter, "finalize", slow_finalize)
+    w.run_job(job)                                            # returns right away: the NAS checks in the background
+    j = db.one("SELECT * FROM jobs")
+    assert j["status"] == "running" and j["lease_until"] is None and "Checking" in j["message"]
+    db.execute("UPDATE workers SET last_seen=?", (time.time() - 3600,))
+    assert remote.reap() == 0                                 # no lease while checking: never taken back
+    gate.set()
+    for _ in range(100):
+        if db.one("SELECT status FROM jobs")["status"] != "running":
+            break
+        time.sleep(0.1)
     assert db.one("SELECT status FROM jobs")["status"] == "done"
+
+
+def test_job_timeline_tells_the_whole_story(setup):
+    from nativarr import db
+    w = setup["worker"]
+    _queue()
+    job = _claim(w)
+    w.run_job(job)
+    _settled()
+    events = setup["client"].get(f"/api/jobs/{job['id']}/events").json()
+    text = " | ".join(e["text"] for e in events)
+    for step in ("Queued", "Sent to Laptop", "Laptop finished encoding", "Checking the result",
+                 "Replaced the original", "Done"):
+        assert step in text, text
+    log = setup["client"].get("/api/log", params={"level": "info"}).json()
+    assert any("Sent to Laptop" in x["text"] for x in log)
+    assert "Sent to Laptop" in setup["client"].get("/api/log/download").text
+    assert db.one("SELECT COUNT(*) n FROM job_events")["n"] >= 6
+
+
+def test_lost_lease_is_explained(setup):
+    from nativarr import db, remote
+    w = setup["worker"]
+    _queue()
+    job = _claim(w)
+    db.execute("UPDATE jobs SET lease_until=?", (time.time() - 1,))
+    remote.reap()
+    events = setup["client"].get(f"/api/jobs/{job['id']}/events").json()
+    assert events[-1]["level"] == "warning" and "hadn't reported for 3 minutes" in events[-1]["text"]
