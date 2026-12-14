@@ -22,7 +22,7 @@ def setup(env, monkeypatch):
     os.symlink(media, share)
     s = config.Settings(libraries=[config.Library(path=str(movies), type="movies")], min_file_size_mb=0,
                         encoder="libx265", schedule_enabled=False, min_savings_percent=0,
-                        pause_when_streaming=False)
+                        pause_when_streaming=False, quality_check="off")
     config.save(s)
     scanner.run_scan()
     monkeypatch.setattr(converter, "state", {**converter.state, "encoders_available": ["libx265"], "paused": False})

@@ -52,6 +52,8 @@ async def basic_auth(request: Request, call_next):
 @app.on_event("startup")
 def startup() -> None:
     db.init()
+    if plex.configured():  # load Plex's file list now, so posters are ready when the page opens
+        plex.refresh_metadata_soon()
     if db.one("SELECT id FROM files WHERE action IS NULL LIMIT 1"):  # first start of 0.7.0: fill in "Needs"
         threading.Thread(target=scanner.reanalyze_all, daemon=True, name="needs").start()
     threading.Thread(target=converter.worker_loop, daemon=True, name="convert").start()
@@ -253,12 +255,20 @@ def file_detail(fid: int):
     return r
 
 
+NO_POSTER = bytes.fromhex("47494638396101000100800000000000ffffff21f90401000000002c00000000010001000002024401003b")
+
+
 @app.get("/api/poster/{fid}")
 def poster(fid: int):
-    data = posters.get(fid)
+    try:
+        data = posters.get(fid)
+    except plex.NotReady:  # Plex's file list is still loading: ask the page to try again shortly
+        return Response(status_code=503, headers={"Cache-Control": "no-store", "Retry-After": "3"})
     if not data:
-        return Response(status_code=404, headers={"Cache-Control": "max-age=600"})
-    return Response(data, media_type="image/jpeg", headers={"Cache-Control": "max-age=3600"})
+        # No artwork: a transparent pixel, so the page shows its placeholder without retrying. Not cached
+        # long, since Plex may match the file soon.
+        return Response(NO_POSTER, media_type="image/gif", headers={"Cache-Control": "max-age=300"})
+    return Response(data, media_type="image/jpeg", headers={"Cache-Control": "max-age=86400"})
 
 
 @app.post("/api/files/{fid}/recheck")

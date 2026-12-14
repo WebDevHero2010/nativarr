@@ -13,8 +13,9 @@ def setup_library(env, files):
     movies = env / "media" / "Movies"
     for rel, kwargs in files.items():
         make_video(movies / rel, **kwargs)
+    # Quality check off: tiny synthetic clips aren't meaningful to score (the quality tests turn it on).
     s = config.Settings(libraries=[config.Library(path=str(movies), type="movies")], min_file_size_mb=0,
-                        encoder="libx265", schedule_enabled=False, min_savings_percent=0)
+                        encoder="libx265", schedule_enabled=False, min_savings_percent=0, quality_check="off")
     config.save(s)
     return movies, s
 
@@ -247,3 +248,31 @@ def test_bulk_undo_and_counts(env):
     assert (movies / "Inception.2010.1080p" / "inception.mkv").exists()
     assert (movies / "Arrival.2016.2160p" / "arrival.mkv").exists()
     assert c.get("/api/renames/counts").json() == {"undone": 2}
+
+
+def test_quality_check_realigns_samples(tmp_path):
+    """A perfect encode whose timestamps land one frame off must not be judged damaged."""
+    import subprocess
+    from nativarr import converter, probe, quality
+    ref, shifted = tmp_path / "ref.mkv", tmp_path / "shifted.mkv"
+    ff = converter.FFMPEG
+    subprocess.run([ff, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=40",
+                    "-c:v", "libx264", "-crf", "18", str(ref)], check=True)
+    subprocess.run([ff, "-v", "error", "-i", str(ref), "-vf", "trim=start_frame=1,setpts=PTS-STARTPTS",
+                    "-c:v", "libx264", "-crf", "16", str(shifted)], check=True)
+    q = quality.compare(ff, str(ref), str(shifted), probe.probe(str(ref)))
+    good = 90 if q["method"] == "vmaf" else 0.98
+    assert q["worst"] > good and "re-aligned" in q["detail"], q
+
+
+@pytest.mark.skipif(not os.environ.get("NATIVARR_QUALITY_FFMPEG"), reason="only in the Docker image")
+def test_image_quality_check_uses_vmaf(tmp_path):
+    import subprocess
+    from nativarr import converter, probe, quality
+    ref, enc = tmp_path / "ref.mkv", tmp_path / "enc.mkv"
+    subprocess.run([converter.FFMPEG, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=8",
+                    "-c:v", "libx264", "-crf", "16", str(ref)], check=True)
+    subprocess.run([converter.FFMPEG, "-v", "error", "-i", str(ref), "-c:v", "libx265", "-crf", "20",
+                    "-x265-params", "log-level=error", str(enc)], check=True)
+    q = quality.compare(converter.FFMPEG, str(ref), str(enc), probe.probe(str(ref)))
+    assert q["method"] == "vmaf" and q["label"].startswith("VMAF") and q["worst"] > 85, q

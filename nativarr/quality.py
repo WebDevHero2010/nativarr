@@ -5,6 +5,7 @@ Rough guide for VMAF: 93+ looks the same to most people, 85-93 minor differences
 from __future__ import annotations
 
 import logging
+import os
 import re
 import subprocess
 
@@ -59,32 +60,62 @@ def _parse(kind: str, text: str) -> float | None:
     return float(m[-1]) if m else None
 
 
+# A sample scoring below this gets re-measured with the original shifted by a few frames: some files (VC-1
+# and MPEG-2 in MKV especially) have timestamps that make "the same moment" land a frame or two apart, and
+# comparing every frame with its neighbour looks like heavy damage even when the encode is perfect.
+SUSPECT = {"vmaf": 90.0, "ssim": 0.97}
+SHIFTS = (1, -1, 2, -2, 3, -3)  # frames
+
+
+def _measure(ffmpeg: str, kind: str, graph: str, original: str, converted: str, start: float, length: float,
+             shift: float = 0.0) -> float | None:
+    cmd = [ffmpeg, "-hide_banner", "-nostdin", "-nostats",
+           "-ss", f"{start:.3f}", "-t", f"{length:.3f}", "-i", converted,
+           "-ss", f"{max(0.0, start + shift):.3f}", "-t", f"{length:.3f}", "-i", original,
+           "-lavfi", graph, "-an", "-sn", "-f", "null", "-"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=900,
+                           creationflags=NO_WINDOW)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log.warning("Quality check failed: %s", e)
+        return None
+    score = _parse(kind, r.stderr)
+    if score is None:
+        log.warning("Quality check gave no score (%s)", (r.stderr.strip().splitlines() or ["?"])[-1])
+    return score
+
+
 def compare(ffmpeg: str, original: str, converted: str, info: dict) -> dict | None:
-    """Score the converted file against the original. None if it couldn't be measured."""
+    """Score the converted file against the original. None if it couldn't be measured.
+    Uses NATIVARR_QUALITY_FFMPEG (the Docker image's VMAF-capable build) when it's there."""
+    extra = os.environ.get("NATIVARR_QUALITY_FFMPEG")
+    if extra and os.path.exists(extra) and method(extra) == "vmaf":
+        ffmpeg = extra
     kind = method(ffmpeg)
     v = (info.get("video") or [{}])[0]
     graph = _graph(kind, v.get("height") or 0, (v.get("bit_depth") or 8) > 8)
-    scores = []
+    frame = 1.0 / float(v.get("fps") or 24)
+    scores, shifted = [], 0
     for start, length in samples(float(info.get("duration") or 0)):
-        cmd = [ffmpeg, "-hide_banner", "-nostdin", "-nostats",
-               "-ss", str(start), "-t", str(length), "-i", converted,
-               "-ss", str(start), "-t", str(length), "-i", original,
-               "-lavfi", graph, "-an", "-sn", "-f", "null", "-"]
-        try:
-            r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=900,
-                               creationflags=NO_WINDOW)
-        except (OSError, subprocess.TimeoutExpired) as e:
-            log.warning("Quality check failed: %s", e)
-            return None
-        score = _parse(kind, r.stderr)
+        score = _measure(ffmpeg, kind, graph, original, converted, start, length)
         if score is None:
-            log.warning("Quality check gave no score (%s)", (r.stderr.strip().splitlines() or ["?"])[-1])
             return None
+        if score < SUSPECT[kind]:
+            best = 0
+            for k in SHIFTS:  # look for a better-aligned match
+                other = _measure(ffmpeg, kind, graph, original, converted, start, length, k * frame)
+                if other is not None and other > score:
+                    score, best = other, k
+            if best:
+                shifted += 1
+                log.info("Quality sample at %.0fs lined up %+d frame(s) off", start, best)
         scores.append(score)
     worst, avg = min(scores), sum(scores) / len(scores)
-    label = f"VMAF {avg:.1f}" if kind == "vmaf" else f"SSIM {avg:.3f}"
+    fmt = (lambda x: f"{x:.1f}") if kind == "vmaf" else (lambda x: f"{x:.3f}")
+    label = f"{'VMAF' if kind == 'vmaf' else 'SSIM'} {fmt(avg)}"
     return {"method": kind, "score": round(avg, 4), "worst": round(worst, 4), "label": label,
-            "samples": len(scores)}
+            "samples": len(scores), "each": [round(x, 4) for x in scores],
+            "detail": "samples " + ", ".join(fmt(x) for x in scores) + (" (re-aligned)" if shifted else "")}
 
 
 def passes(result: dict, vmaf_min: float) -> bool:
