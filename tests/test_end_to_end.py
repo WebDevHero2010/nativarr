@@ -253,14 +253,16 @@ def test_bulk_undo_and_counts(env):
 def test_quality_check_realigns_samples(tmp_path):
     """A perfect encode whose timestamps land one frame off must not be judged damaged."""
     import subprocess
-    from nativarr import probe, quality
+    from nativarr import converter, probe, quality
     ref, shifted = tmp_path / "ref.mkv", tmp_path / "shifted.mkv"
-    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=40",
+    ff = converter.FFMPEG
+    subprocess.run([ff, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=40",
                     "-c:v", "libx264", "-crf", "18", str(ref)], check=True)
-    subprocess.run(["ffmpeg", "-v", "error", "-i", str(ref), "-vf", "trim=start_frame=1,setpts=PTS-STARTPTS",
+    subprocess.run([ff, "-v", "error", "-i", str(ref), "-vf", "trim=start_frame=1,setpts=PTS-STARTPTS",
                     "-c:v", "libx264", "-crf", "16", str(shifted)], check=True)
-    q = quality.compare("ffmpeg", str(ref), str(shifted), probe.probe(str(ref)))
-    assert q["worst"] > 0.98 and "re-aligned" in q["detail"], q
+    q = quality.compare(ff, str(ref), str(shifted), probe.probe(str(ref)))
+    good = 90 if q["method"] == "vmaf" else 0.98
+    assert q["worst"] > good and "re-aligned" in q["detail"], q
 
 
 @pytest.mark.skipif(not os.environ.get("NATIVARR_QUALITY_FFMPEG"), reason="only in the Docker image")
