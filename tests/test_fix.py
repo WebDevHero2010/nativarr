@@ -50,7 +50,7 @@ def _library(env, name, extra, seconds=3, size="1920x1080"):
     path = make_video(movies / "Show (2016)" / name, vcodec="libx265", seconds=seconds, size=size,
                       extra=extra)
     config.save(config.Settings(libraries=[config.Library(path=str(movies), type="tv")], min_file_size_mb=0,
-                                encoder="libx265", schedule_enabled=False, pause_when_streaming=False))
+                                encoder="libx265", schedule_enabled=False, pause_when_streaming=False, quality_check="off"))
     scanner.run_scan()
     return path
 

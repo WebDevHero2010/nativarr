@@ -13,8 +13,9 @@ def setup_library(env, files):
     movies = env / "media" / "Movies"
     for rel, kwargs in files.items():
         make_video(movies / rel, **kwargs)
+    # Quality check off: tiny synthetic clips aren't meaningful to score (the quality tests turn it on).
     s = config.Settings(libraries=[config.Library(path=str(movies), type="movies")], min_file_size_mb=0,
-                        encoder="libx265", schedule_enabled=False, min_savings_percent=0)
+                        encoder="libx265", schedule_enabled=False, min_savings_percent=0, quality_check="off")
     config.save(s)
     return movies, s
 
