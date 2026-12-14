@@ -89,3 +89,10 @@ def test_ffmpeg_errors_are_never_blank():
     assert "killed" in converter.ffmpeg_error(-9, [])
     assert "exit code 1" in converter.ffmpeg_error(1, ["", "   ", "libva info: VA-API version 1.20"])
     assert converter.ffmpeg_error(1, ["x", "Error while decoding", "Conversion failed!"]).endswith("Conversion failed!")
+
+
+def test_best_offset_finds_the_matching_frames():
+    from nativarr import quality
+    frames = [bytes([(i * 7 + j) % 256 for j in range(144)]) for i in range(100)]
+    k, cost = quality.best_offset(frames[30:60], frames)
+    assert k == 30 and cost == 0
