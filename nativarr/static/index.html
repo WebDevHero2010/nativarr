@@ -296,6 +296,16 @@
       </div>
 
       <div class="card">
+        <div class="card-head"><h3>Recent log</h3>
+          <span><select id="log-level"><option value="warning">Warnings and errors</option><option value="info">Everything</option><option value="error">Errors only</option></select>
+          <input id="log-q" type="search" placeholder="Search the log" style="width:180px">
+          <button type="button" class="small" id="log-refresh">Refresh</button>
+          <a class="button small" href="/api/log/download">Download</a></span></div>
+        <p class="muted small-note">What Nativarr has been doing since it last started. Each conversion also has its own timeline: click it on the Convert page. Download the log to send with a bug report.</p>
+        <div id="log-list" class="timeline log-list"></div>
+      </div>
+
+      <div class="card">
         <h3>New downloads</h3>
         <label>Check for new files every (minutes, 0 = only when Sonarr/Radarr say so) <input name="new_files_minutes" type="number" min="0" max="1440"></label>
         <label>Fix new files on their own

@@ -71,6 +71,8 @@ Device profiles are plain JSON. To add your own device, copy `nativarr/profiles/
 
 Conversions run during the hours you choose (1–7 AM by default). The Convert page shows progress, speed and time left. A conversion freezes while someone is watching Plex, or when you click **Pause**, and carries on from the same point afterwards. If the container restarts, an unfinished conversion starts over.
 
+**Every job has a timeline.** Click a job on the Convert page to see each step with its time: queued, sent to a worker, encoding attempts and any ffmpeg errors, the checks and quality scores, the swap, and what Plex was told. **Settings → Recent log** shows Nativarr's own log, and you can download it to attach to a bug report.
+
 **Repairing** copies the whole file with the video's stream headers rebuilt, without re-encoding, then goes through the same checks before replacing the original. Repairs start right away instead of waiting for the schedule.
 
 **Renaming** never overwrites an existing file, stays inside your library folders, and can be undone from the Rename page.

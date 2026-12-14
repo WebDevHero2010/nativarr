@@ -56,6 +56,15 @@ CREATE TABLE IF NOT EXISTS playback_events (
 CREATE INDEX IF NOT EXISTS playback_at ON playback_events(at);
 CREATE INDEX IF NOT EXISTS playback_file ON playback_events(file_id);
 
+CREATE TABLE IF NOT EXISTS job_events (
+    id INTEGER PRIMARY KEY,
+    job_id INTEGER,
+    at REAL,
+    level TEXT,               -- info, warning, error
+    text TEXT
+);
+CREATE INDEX IF NOT EXISTS job_events_job ON job_events(job_id);
+
 CREATE TABLE IF NOT EXISTS alert_dismissals (
     file_id INTEGER PRIMARY KEY,
     at REAL               -- plays before this time are no longer shown as alerts
@@ -155,6 +164,10 @@ def init() -> None:
         # Jobs that were running here when the app stopped go back to the queue. Jobs on a remote worker
         # keep going: the worker is still encoding and reports back, or its lease runs out.
         c.execute("UPDATE jobs SET status='queued', progress=0 WHERE status='running' AND worker IS NULL")
+        # ...and ones the NAS was checking for a worker (no lease while checking) start over.
+        c.execute("UPDATE jobs SET status='queued', progress=0, worker=NULL, message='Nativarr restarted while "
+                  "checking this, so it went back in the queue' WHERE status='running' AND worker IS NOT NULL "
+                  "AND lease_until IS NULL")
 
 
 def rows(sql: str, params: tuple | list = ()) -> list[dict[str, Any]]:

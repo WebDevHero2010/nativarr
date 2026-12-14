@@ -239,7 +239,7 @@ class Worker:
                 connected = False  # say hello again next time (also re-registers a removed worker)
                 self._set("error", str(e), job=None, progress=None)
                 self.stop_event.wait(backoff)
-                backoff = min(backoff * 2, 120)
+                backoff = min(backoff * 2, 30)  # come back quickly after the NAS restarts
             except Exception as e:  # never die; report and try again later
                 log.exception("Worker loop error")
                 self._set("error", f"Unexpected error: {e}", job=None, progress=None)
@@ -305,6 +305,7 @@ class Worker:
             result = self._retry(lambda: self.server.call("complete", job_id=jid, encoder=encoder))
             self._set("idle", f"{name}: {result.get('message') or result.get('status')}", progress=None)
             self.state["last"] = {"name": name, "status": result.get("status"), "message": result.get("message")}
+            self._remove(str(tmp))  # the NAS has its copy; free the temp space before the next job
         except Cancelled as e:
             self._remove(staged)
             if self.stop_event.is_set():  # we're quitting: hand the job back so it doesn't wait for the lease
@@ -411,7 +412,7 @@ class Worker:
             self._kill(proc, handle)
             raise
         proc.wait()
-        return proc.returncode, "\n".join(tail[-5:])
+        return proc.returncode, converter.ffmpeg_error(proc.returncode, tail)
 
     def _pause(self, handle, jid: int, pct: float | None, encoder: str, hold: str | None) -> None:
         """Freeze ffmpeg until the server and this computer both say go. Keeps reporting so the job's lease

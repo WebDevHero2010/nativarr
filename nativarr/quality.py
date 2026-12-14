@@ -95,20 +95,26 @@ def compare(ffmpeg: str, original: str, converted: str, info: dict) -> dict | No
     v = (info.get("video") or [{}])[0]
     graph = _graph(kind, v.get("height") or 0, (v.get("bit_depth") or 8) > 8)
     frame = 1.0 / float(v.get("fps") or 24)
-    scores, shifted = [], 0
+    scores, shifted, offset = [], 0, 0
     for start, length in samples(float(info.get("duration") or 0)):
-        score = _measure(ffmpeg, kind, graph, original, converted, start, length)
+        # An offset found on one sample usually holds for the whole file, so start from it.
+        score = _measure(ffmpeg, kind, graph, original, converted, start, length, offset * frame)
         if score is None:
             return None
         if score < SUSPECT[kind]:
-            best = 0
-            for k in SHIFTS:  # look for a better-aligned match
+            best = offset
+            for k in (0, *SHIFTS):  # look for a better-aligned match
+                if k == offset:
+                    continue
                 other = _measure(ffmpeg, kind, graph, original, converted, start, length, k * frame)
                 if other is not None and other > score:
                     score, best = other, k
-            if best:
-                shifted += 1
-                log.info("Quality sample at %.0fs lined up %+d frame(s) off", start, best)
+                if score >= SUSPECT[kind]:
+                    break  # good enough: no need to try the rest
+            offset = best
+        if offset:
+            shifted += 1
+            log.info("Quality sample at %.0fs lined up %+d frame(s) off", start, offset)
         scores.append(score)
     worst, avg = min(scores), sum(scores) / len(scores)
     fmt = (lambda x: f"{x:.1f}") if kind == "vmaf" else (lambda x: f"{x:.3f}")
