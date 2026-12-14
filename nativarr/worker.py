@@ -411,7 +411,7 @@ class Worker:
             self._kill(proc, handle)
             raise
         proc.wait()
-        return proc.returncode, "\n".join(tail[-5:])
+        return proc.returncode, converter.ffmpeg_error(proc.returncode, tail)
 
     def _pause(self, handle, jid: int, pct: float | None, encoder: str, hold: str | None) -> None:
         """Freeze ffmpeg until the server and this computer both say go. Keeps reporting so the job's lease

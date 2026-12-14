@@ -186,3 +186,4 @@ button.danger:hover:not(:disabled) { border-color: var(--bad); background: #f851
 #group-table td.acts { white-space: nowrap; text-align: right; }
 #group-table td.acts button { margin-left: 6px; }
 #rename-table tr.rgroup td { background: var(--panel2); padding-top: 8px; padding-bottom: 8px; }
+.fail-msg { font-size: 12px; color: var(--bad); max-width: 460px; overflow-wrap: anywhere; }

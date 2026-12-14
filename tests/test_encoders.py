@@ -83,3 +83,9 @@ def test_windows_qsv_needs_no_vaapi(monkeypatch):
     monkeypatch.setattr(converter, "WINDOWS", True)
     for a in converter.build_commands("/m/in.mkv", "/c/out.mkv", "hevc_qsv", config.Settings(), BUDGET_INFO):
         assert not any("vaapi" in x for x in a) and "hevc_qsv" in a
+
+
+def test_ffmpeg_errors_are_never_blank():
+    assert "killed" in converter.ffmpeg_error(-9, [])
+    assert "exit code 1" in converter.ffmpeg_error(1, ["", "   ", "libva info: VA-API version 1.20"])
+    assert converter.ffmpeg_error(1, ["x", "Error while decoding", "Conversion failed!"]).endswith("Conversion failed!")

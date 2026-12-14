@@ -432,6 +432,20 @@ def _hold(proc: subprocess.Popen, job_id: int, s: config.Settings) -> None:
         db.execute("UPDATE jobs SET message=NULL WHERE id=?", (job_id,))
 
 
+SIGNALS = {9: "it was killed (often the system running out of memory)", 15: "it was stopped",
+           11: "ffmpeg crashed", 6: "ffmpeg crashed"}
+
+
+def ffmpeg_error(code: int, lines: list[str]) -> str:
+    """A readable reason for a failed ffmpeg run: its last real error lines, or what ended it."""
+    useful = [ln.strip() for ln in lines if ln.strip() and not ln.strip().startswith(("libva info", "frame="))]
+    if useful:
+        return "\n".join(useful[-4:])
+    if code < 0:
+        return f"ffmpeg stopped: {SIGNALS.get(-code, f'signal {-code}')}"
+    return f"ffmpeg stopped with exit code {code} and no error message"
+
+
 def _run_ffmpeg(cmd: list[str], job_id: int, duration: float, s: config.Settings,
                 fps: float = 0.0) -> tuple[int, str]:
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -474,7 +488,7 @@ def _run_ffmpeg(cmd: list[str], job_id: int, duration: float, s: config.Settings
             if reason and "schedule" not in reason:
                 _hold(proc, job_id, s)
     proc.wait()
-    return proc.returncode, "\n".join(stderr_tail[-5:])
+    return proc.returncode, ffmpeg_error(proc.returncode, stderr_tail)
 
 
 def process(job: dict[str, Any], s: config.Settings) -> None:
@@ -487,6 +501,9 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
     state.update(job_id=jid, status="running", detail=os.path.basename(src))
 
     def finish(status: str, message: str = "", new_size: int | None = None):
+        if status == "failed":  # a failure must always say why
+            message = (message or "").strip() or "Stopped without an error message; the container log has details"
+            log.warning("Job %s failed: %s", jid, message)
         db.execute("UPDATE jobs SET status=?, message=?, new_size=?, finished_at=?, progress=? WHERE id=?",
                    (status, message, new_size, db.now(), 100 if status == "done" else 0, jid))
 

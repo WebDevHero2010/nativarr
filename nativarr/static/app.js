@@ -693,6 +693,7 @@ function jobResult(j) {
     return `<div>${j.old_size ? gb(j.old_size) : ""}</div>${msg ? `<div class="muted" style="font-size:12px">${msg}</div>` : ""}`;
   }
   if (j.status === "queued") return j.old_size ? `<span class="muted">${gb(j.old_size)}</span>` : "";
+  if (j.status === "failed") return `<div class="fail-msg">${msg.replace(/\n/g, "<br>") || "Failed without a reason; check the container log"}</div>`;
   return msg;
 }
 let jobsLoading = false;
