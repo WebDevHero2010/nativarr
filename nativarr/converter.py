@@ -446,8 +446,13 @@ def ffmpeg_error(code: int, lines: list[str]) -> str:
     return f"ffmpeg stopped with exit code {code} and no error message"
 
 
+CHECK_EVERY = 30.0          # seconds between checks for Plex streams, the schedule and workers
+_handoff: set[int] = set()   # NAS conversions stopped so a faster worker can take them
+HANDOFF_BEFORE = 75.0        # only hand over jobs that are less than this % done
+
+
 def _run_ffmpeg(cmd: list[str], job_id: int, duration: float, s: config.Settings,
-                fps: float = 0.0) -> tuple[int, str]:
+                fps: float = 0.0, can_hand_off: bool = False) -> tuple[int, str]:
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     last_check = 0.0
     stderr_tail: list[str] = []
@@ -460,6 +465,7 @@ def _run_ffmpeg(cmd: list[str], job_id: int, duration: float, s: config.Settings
     threading.Thread(target=read_err, daemon=True).start()
     report: dict[str, str] = {}
     last_write = 0.0
+    done_pct = 0.0
     for line in proc.stdout:  # type: ignore[union-attr]
         key, sep, value = line.strip().partition("=")
         if sep:
@@ -471,6 +477,7 @@ def _run_ffmpeg(cmd: list[str], job_id: int, duration: float, s: config.Settings
                 last_write = time.time()
                 pct, speed = progress_from(report, duration, fps)
                 if pct is not None:
+                    done_pct = pct
                     note = None
                     if speed and speed > 0 and duration:
                         left = duration * (1 - pct / 100) / speed
@@ -482,11 +489,18 @@ def _run_ffmpeg(cmd: list[str], job_id: int, duration: float, s: config.Settings
             proc.terminate()
             break
         now = time.time()
-        if state["paused"] or now - last_check > 30:  # manual pause right away; Plex checked every 30 s
+        if state["paused"] or now - last_check > CHECK_EVERY:  # manual pause right away; Plex every 30 s
             last_check = now
             reason = "Paused" if state["paused"] else (_blocked(s) if s.pause_when_streaming else None)
             if reason and "schedule" not in reason:
                 _hold(proc, job_id, s)
+            if can_hand_off and done_pct < HANDOFF_BEFORE:
+                from . import remote
+                if not remote.nas_should_convert(config.load()) and remote.online():
+                    log.info("Job %s: a worker is online, handing it over", job_id)
+                    _handoff.add(job_id)
+                    proc.terminate()
+                    break
     proc.wait()
     return proc.returncode, ffmpeg_error(proc.returncode, stderr_tail)
 
@@ -530,11 +544,18 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
     for cmd in commands:
         log.info("Encoding %s with %s", src, encoder)
         fps = float((info.get("video") or [{}])[0].get("fps") or 0)
-        code, err = _run_ffmpeg(cmd, jid, info.get("duration") or 0, s, fps)
+        code, err = _run_ffmpeg(cmd, jid, info.get("duration") or 0, s, fps, can_hand_off=not repair)
         if jid in _cancel:
             _cancel.discard(jid)
             _cleanup(tmp)
             return finish("cancelled")
+        if jid in _handoff:  # back in the queue for the worker
+            _handoff.discard(jid)
+            _cleanup(tmp)
+            db.execute("UPDATE jobs SET status='queued', progress=0, started_at=NULL, message=? WHERE id=?",
+                       ("Handed to a remote worker, which is faster", jid))
+            _wake.set()
+            return
         if code == 0:
             ok = True
             break

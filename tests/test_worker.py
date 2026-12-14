@@ -272,3 +272,31 @@ def test_worker_takes_playback_fix_jobs(setup):
     assert j["status"] in ("done", "skipped") and j["kind"] == "fix", j
     if j["status"] == "done":
         assert "direct play" in j["message"]
+
+
+def test_nas_waits_for_workers_after_a_restart(setup, monkeypatch):
+    from nativarr import config, db, remote
+    w = setup["worker"]
+    w.hello()
+    db.execute("UPDATE workers SET last_seen=?", (time.time() - 600,))   # quiet while the NAS was restarting
+    monkeypatch.setattr(remote, "STARTED", time.time() - 30)
+    assert not remote.nas_should_convert(config.load())                  # give it time to come back
+    monkeypatch.setattr(remote, "STARTED", time.time() - 3600)
+    assert remote.nas_should_convert(config.load())                      # long gone: the NAS carries on
+
+
+def test_nas_hands_running_conversion_to_worker(setup, monkeypatch):
+    from nativarr import config, converter, db
+    w = setup["worker"]
+    monkeypatch.setattr(converter, "CHECK_EVERY", 0.0)
+    _queue()
+    job = db.one("SELECT * FROM jobs")
+    db.execute("UPDATE jobs SET status='running' WHERE id=?", (job["id"],))
+    w.hello()                                   # the laptop comes online while the NAS is converting
+    converter.process(job, config.load())
+    j = db.one("SELECT * FROM jobs")
+    assert j["status"] == "queued" and "Handed to a remote worker" in j["message"], j
+    assert not list((setup["env"] / "cache").glob("job-*")) if (setup["env"] / "cache").exists() else True
+    job = _claim(w)                             # and the worker takes it
+    w.run_job(job)
+    assert db.one("SELECT status FROM jobs")["status"] == "done"

@@ -239,7 +239,7 @@ class Worker:
                 connected = False  # say hello again next time (also re-registers a removed worker)
                 self._set("error", str(e), job=None, progress=None)
                 self.stop_event.wait(backoff)
-                backoff = min(backoff * 2, 120)
+                backoff = min(backoff * 2, 30)  # come back quickly after the NAS restarts
             except Exception as e:  # never die; report and try again later
                 log.exception("Worker loop error")
                 self._set("error", f"Unexpected error: {e}", job=None, progress=None)

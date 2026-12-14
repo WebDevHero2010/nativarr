@@ -11,6 +11,7 @@ import logging
 import os
 import secrets
 import threading
+import time
 from typing import Any
 
 from . import __version__, config, converter, db, probe
@@ -88,9 +89,24 @@ def online(include_paused: bool = False) -> list[dict[str, Any]]:
     return db.rows(sql, (db.now() - ONLINE_SECONDS,))
 
 
+STARTED = time.time()
+STARTUP_GRACE = 240     # after Nativarr starts, wait this long for workers to reconnect...
+RECENT_BEFORE = 1800    # ...if they were seen this recently before the restart
+
+
+def workers_expected() -> bool:
+    """A worker is online, or Nativarr just restarted and a worker that was around will be back shortly
+    (workers keep trying to reconnect; an update shouldn't let the slow NAS grab the next conversion)."""
+    if online():
+        return True
+    if time.time() - STARTED < STARTUP_GRACE:
+        return bool(db.one("SELECT id FROM workers WHERE paused=0 AND last_seen > ?", (STARTED - RECENT_BEFORE,)))
+    return False
+
+
 def nas_should_convert(s: config.Settings) -> bool:
     """Whether the NAS's own queue takes conversion jobs (repairs always run on the NAS)."""
-    return s.nas_converts_with_workers or not online()
+    return s.nas_converts_with_workers or not workers_expected()
 
 
 def _in_library(path: str, s: config.Settings) -> bool:
