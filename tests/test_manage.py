@@ -16,7 +16,8 @@ def library(env, recycle=False):
     make_video(movies / "Good (2000)" / "Good (2000).mkv")
     bad = movies / "Broken (2001)" / "Broken (2001).mkv"
     bad.parent.mkdir(parents=True)
-    bad.write_bytes(os.urandom(4096))
+    # Not random bytes: once in a while those look like some format to ffprobe and the test flakes.
+    bad.write_bytes(b"this is not a video file, just an interrupted download\n" * 80)
     (bad.parent / "Broken (2001).en.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nHi\n")
     if recycle:
         (root / "#recycle").mkdir()
