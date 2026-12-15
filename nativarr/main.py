@@ -661,6 +661,14 @@ def download_log():
                     headers={"Content-Disposition": 'attachment; filename="nativarr-log.txt"'})
 
 
+@app.get("/api/jobs/{jid}/compare.jpg")
+def job_compare_picture(jid: int):
+    path = config.CONFIG_DIR / "quality" / f"job-{int(jid)}.jpg"
+    if not path.exists():
+        raise HTTPException(404, "No picture for this job")
+    return Response(path.read_bytes(), media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/jobs/{jid}/events")
 def job_events(jid: int):
     return db.rows("SELECT at, level, text FROM job_events WHERE job_id=? ORDER BY id", (jid,))
@@ -692,6 +700,10 @@ def cancel_job(jid: int):
 def clear_finished():
     db.execute("DELETE FROM jobs WHERE status IN ('done','failed','skipped','cancelled')")
     db.execute("DELETE FROM job_events WHERE job_id NOT IN (SELECT id FROM jobs)")
+    keep = {r["id"] for r in db.rows("SELECT id FROM jobs")}
+    for pic in (config.CONFIG_DIR / "quality").glob("job-*.jpg"):
+        if pic.stem.split("-")[-1].isdigit() and int(pic.stem.split("-")[-1]) not in keep:
+            pic.unlink(missing_ok=True)
     return {"ok": True}
 
 
