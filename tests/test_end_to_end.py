@@ -261,9 +261,11 @@ def test_quality_check_realigns_samples(tmp_path):
     # 37 frames (about 1.5 s) apart, like a VC-1 file whose timestamps send the jump to the wrong moment.
     subprocess.run([ff, "-v", "error", "-i", str(ref), "-vf", "trim=start_frame=37,setpts=PTS-STARTPTS",
                     "-c:v", "libx264", "-crf", "16", str(shifted)], check=True)
-    q = quality.compare(ff, str(ref), str(shifted), probe.probe(str(ref)))
+    pic = tmp_path / "pic.jpg"
+    q = quality.compare(ff, str(ref), str(shifted), probe.probe(str(ref)), str(pic))
     good = 90 if q["method"] == "vmaf" else 0.98
     assert q["worst"] > good and q["offsets"] == [37, 37, 37], q
+    assert q["drifts"] == [0, 0, 0] and q["picture"] == str(pic) and pic.stat().st_size > 1000
 
 
 @pytest.mark.skipif(not os.environ.get("NATIVARR_QUALITY_FFMPEG"), reason="only in the Docker image")

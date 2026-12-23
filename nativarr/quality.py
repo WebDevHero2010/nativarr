@@ -43,7 +43,10 @@ def samples(duration: float) -> list[tuple[float, float]]:
     return [(round(duration * f, 2), SAMPLE_SECONDS) for f in SAMPLE_AT]
 
 
-def _graph(kind: str, height: int, ten_bit: bool, skip: int = 0) -> str:
+DEINTERLACE = "bwdif=mode=send_frame:deint=all"  # for the original, when the encode was deinterlaced
+
+
+def _graph(kind: str, height: int, ten_bit: bool, skip: int = 0, ref_filter: str = "") -> str:
     """The comparison filter. skip: frames to drop from the start of the original's window, so both line up."""
     fmt = "yuv420p10le" if ten_bit else "yuv420p"
     # Compare at 1080p at most: faster on a NAS, and what the VMAF model is made for.
@@ -53,7 +56,8 @@ def _graph(kind: str, height: int, ten_bit: bool, skip: int = 0) -> str:
     # shortest=1: the original's window is longer than the sample; stop when the sample ends instead of
     # comparing its last frame with the rest of the window.
     metric = "libvmaf=n_threads=4:n_subsample=2:shortest=1" if kind == "vmaf" else "ssim=shortest=1"
-    return f"[0:v]{prep}[d];[1:v]{trim}{prep}[r];[d][r]{metric}"
+    ref = f"{ref_filter}," if ref_filter else ""
+    return f"[0:v]{prep}[d];[1:v]{trim}{ref}{prep}[r];[d][r]{metric}"
 
 
 def _parse(kind: str, text: str) -> float | None:
@@ -121,7 +125,33 @@ def _measure(ffmpeg: str, kind: str, graph: str, original: str, converted: str, 
     return score
 
 
-def compare(ffmpeg: str, original: str, converted: str, info: dict) -> dict | None:
+def drift(dist: list[bytes], ref: list[bytes], skip: int) -> int:
+    """How many frames the end of the sample has slipped against the original, compared with its start.
+    Non-zero means the frames don't correspond one to one (pulldown, interlacing or dropped frames)."""
+    n = len(dist)
+    if n < MATCH_FRAMES * 2:
+        return 0
+    end_k, _ = best_offset(dist[-MATCH_FRAMES:], ref)
+    return end_k - (skip + n - MATCH_FRAMES)
+
+
+def snapshot(ffmpeg: str, original: str, converted: str, start: float, ref_start: float, skip: int,
+             frame: int, fps: float, out: str) -> bool:
+    """Save one frame of the converted sample next to the same frame of the original, as a JPEG."""
+    at_dist = start + frame / fps
+    at_ref = ref_start + (skip + frame) / fps
+    cmd = [ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-y",
+           "-ss", f"{at_dist:.3f}", "-i", converted, "-ss", f"{at_ref:.3f}", "-i", original,
+           "-filter_complex", "[0:v]scale=800:-2,setsar=1[a];[1:v]scale=800:-2,setsar=1[b];[a][b]hstack=inputs=2",
+           "-frames:v", "1", "-q:v", "4", out]
+    try:
+        return subprocess.run(cmd, capture_output=True, timeout=300, creationflags=NO_WINDOW).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def compare(ffmpeg: str, original: str, converted: str, info: dict, picture: str | None = None,
+            ref_filter: str = "") -> dict | None:
     """Score the converted file against the original. None if it couldn't be measured.
     Uses NATIVARR_QUALITY_FFMPEG (the Docker image's VMAF-capable build) when it's there."""
     extra = os.environ.get("NATIVARR_QUALITY_FFMPEG")
@@ -131,7 +161,7 @@ def compare(ffmpeg: str, original: str, converted: str, info: dict) -> dict | No
     v = (info.get("video") or [{}])[0]
     height, ten_bit = v.get("height") or 0, (v.get("bit_depth") or 8) > 8
     fps = float(v.get("fps") or 24)
-    scores, offsets = [], []
+    scores, offsets, drifts, where = [], [], [], []
     for start, length in samples(float(info.get("duration") or 0)):
         ref_start = max(0.0, start - WINDOW)
         ref_length = length + (start - ref_start) + WINDOW
@@ -140,8 +170,10 @@ def compare(ffmpeg: str, original: str, converted: str, info: dict) -> dict | No
         if dist_t and ref_t:
             found, _ = best_offset(dist_t, ref_t)
             skip = found
+            drifts.append(drift(dist_t, ref_t, skip))
         offsets.append(skip - round((start - ref_start) * fps))
-        score = _measure(ffmpeg, kind, _graph(kind, height, ten_bit, skip), original, converted,
+        where.append((start, ref_start, skip, len(dist_t) or int(length * fps)))
+        score = _measure(ffmpeg, kind, _graph(kind, height, ten_bit, skip, ref_filter), original, converted,
                          start, length, ref_start, ref_length)
         if score is None:
             return None
@@ -152,9 +184,19 @@ def compare(ffmpeg: str, original: str, converted: str, info: dict) -> dict | No
     note = (" (lined up by " + ", ".join(f"{o:+d}" for o in offsets) + " frames)") if moved else ""
     if moved:
         log.info("Quality samples lined up by %s frames", offsets)
+    slipped = [d for d in drifts if abs(d) >= 2]
+    if slipped:
+        note += (f"; frames drift apart within {len(slipped)} sample(s) (by {', '.join(f'{d:+d}' for d in slipped)}"
+                 " frames), so the original probably has pulldown, interlacing or dropped frames there")
+    picture_ok = False
+    if picture:  # the worst sample, converted next to original, so a person can judge
+        i = scores.index(worst)
+        start, ref_start, skip, n = where[i]
+        picture_ok = snapshot(ffmpeg, original, converted, start, ref_start, skip, n // 2, fps, picture)
     return {"method": kind, "score": round(avg, 4), "worst": round(worst, 4),
             "label": f"{'VMAF' if kind == 'vmaf' else 'SSIM'} {fmt(avg)}", "samples": len(scores),
-            "each": [round(x, 4) for x in scores], "offsets": offsets,
+            "each": [round(x, 4) for x in scores], "offsets": offsets, "drifts": drifts,
+            "picture": picture if picture_ok else None,
             "detail": "samples " + ", ".join(fmt(x) for x in scores) + note}
 
 

@@ -195,10 +195,13 @@ def _own_job(wid: str, job_id: int) -> dict[str, Any] | None:
     return job
 
 
-def progress(wid: str, job_id: int, pct: float | None, message: str | None, encoder: str | None = None) -> dict[str, Any]:
+def progress(wid: str, job_id: int, pct: float | None, message: str | None, encoder: str | None = None,
+             event: str | None = None, level: str = "info") -> dict[str, Any]:
     """Record progress and tell the worker whether to keep going, pause, or stop."""
     w = _worker(wid)
     job = _own_job(wid, job_id)
+    if job and event:  # a line for the job's timeline, from the worker
+        converter.event(job_id, f"{w['name']}: {event}"[:1500], level if level in ("info", "warning", "error") else "info")
     if not job:
         _touch(wid, "Job taken back", None)
         return {"action": "cancel", "reason": "The NAS took this job back (cancelled, or the worker was gone too long)"}
@@ -240,7 +243,8 @@ def progress(wid: str, job_id: int, pct: float | None, message: str | None, enco
     return {"action": "continue"}
 
 
-def complete(wid: str, job_id: int, encoder: str | None = None) -> dict[str, Any]:
+def complete(wid: str, job_id: int, encoder: str | None = None, deinterlaced: int = 0,
+             frames: int = 0) -> dict[str, Any]:
     """The worker has written its result next to the original. The NAS checks it and swaps it in, in the
     background: the quality check on a long movie can take many minutes on a NAS, and the worker shouldn't
     sit waiting (and look gone) meanwhile. While the NAS checks, the job has no lease, so it isn't taken
@@ -264,7 +268,8 @@ def complete(wid: str, job_id: int, encoder: str | None = None) -> dict[str, Any
     if started:
         converter.event(job_id, f"{w['name']} finished encoding" + (f" with {converter.ENCODER_NAMES.get(encoder, encoder)}" if encoder else "")
                         + " and copied the result next to the original")
-        threading.Thread(target=_finish_remote, args=(dict(job), w, wid, produced), daemon=True,
+        job = {**dict(job), "deinterlaced": int(deinterlaced or 0), "frames": int(frames or 0)}
+        threading.Thread(target=_finish_remote, args=(job, w, wid, produced), daemon=True,
                          name=f"check-{job_id}").start()
     return {"status": "checking", "message": "Sent back; the NAS is checking it before it replaces the original"}
 

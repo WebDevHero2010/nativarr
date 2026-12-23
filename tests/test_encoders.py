@@ -96,3 +96,13 @@ def test_best_offset_finds_the_matching_frames():
     frames = [bytes([(i * 7 + j) % 256 for j in range(144)]) for i in range(100)]
     k, cost = quality.best_offset(frames[30:60], frames)
     assert k == 30 and cost == 0
+
+
+def test_drift_spots_frames_that_dont_line_up():
+    from nativarr import quality
+    frames = [bytes([(i * 7 + j) % 256 for j in range(144)]) for i in range(300)]
+    same = frames[50:200]
+    assert quality.drift(same, frames, 50) == 0
+    dropped = [f for i, f in enumerate(frames[50:260]) if i % 6]   # every 6th frame missing
+    k, _ = quality.best_offset(dropped, frames)
+    assert quality.drift(dropped, frames, k) > 10

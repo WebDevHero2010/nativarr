@@ -28,6 +28,10 @@ def _setup_env() -> None:
             os.environ.setdefault("NATIVARR_FFMPEG", str(folder / "ffmpeg.exe"))
             os.environ.setdefault("NATIVARR_FFPROBE", str(folder / "ffprobe.exe"))
             break
+    for folder in (app_dir() / "handbrake", app_dir()):
+        if (folder / "HandBrakeCLI.exe").exists():
+            os.environ.setdefault("NATIVARR_HANDBRAKE", str(folder / "HandBrakeCLI.exe"))
+            break
     os.environ.setdefault("NATIVARR_CONFIG_DIR", str(data_dir()))
     import tempfile
     os.environ.setdefault("NATIVARR_CACHE_DIR", str(Path(tempfile.gettempdir()) / "Nativarr Worker"))
@@ -58,6 +62,8 @@ COLORS = {"working": "#2bb39a", "idle": "#2bb39a", "paused": "#d29922", "error":
           "connecting": "#8b98a5", "starting": "#8b98a5", "stopped": "#8b98a5", "setup": "#8b98a5"}
 STATUS_WORDS = {"working": "Converting", "idle": "Ready", "paused": "Paused", "error": "Problem",
                 "connecting": "Connecting", "starting": "Starting", "stopped": "Stopped", "setup": "Not set up yet"}
+ENGINE_CHOICES = [("auto", "HandBrake (recommended: handles interlaced and TV sources)"),
+                  ("ffmpeg", "ffmpeg only")]
 ENCODER_CHOICES = [("auto", "Automatic (fastest that works)"), ("hevc_nvenc", "NVIDIA NVENC"),
                    ("hevc_amf", "AMD AMF"), ("hevc_qsv", "Intel Quick Sync"), ("libx265", "Software (x265, slow)")]
 
@@ -316,6 +322,7 @@ class SettingsWindow:
             "nas": tk.StringVar(value=mapping.nas),
             "local": tk.StringVar(value=mapping.local),
             "encoder": tk.StringVar(value=dict(ENCODER_CHOICES).get(cfg.encoder, ENCODER_CHOICES[0][1])),
+            "engine": tk.StringVar(value=dict(ENGINE_CHOICES).get(cfg.engine, ENGINE_CHOICES[0][1])),
             "temp": tk.StringVar(value=cfg.temp_dir),
             "battery": tk.BooleanVar(value=cfg.pause_on_battery),
             "startup": tk.BooleanVar(value=cfg.start_with_windows),
@@ -359,6 +366,9 @@ class SettingsWindow:
         r += 1
         row("Encoder", ttk.Combobox(f, textvariable=self.vars["encoder"], values=[v for _, v in ENCODER_CHOICES],
                                     state="readonly", width=45))
+        row("Converter", ttk.Combobox(f, textvariable=self.vars["engine"], values=[v for _, v in ENGINE_CHOICES],
+                                      state="readonly", width=45),
+            "HandBrake encodes the video; the original's audio and subtitles are copied back untouched.")
         row("Temporary folder", ttk.Entry(f, textvariable=self.vars["temp"], width=48),
             "Leave empty for the Windows temp folder. Needs free space about the size of the movie being converted.",
             ttk.Button(f, text="Browse…", command=lambda: self.pick("temp")))
@@ -392,6 +402,7 @@ class SettingsWindow:
     def collect(self) -> WorkerConfig:
         v = {k: var.get() for k, var in self.vars.items()}
         encoder = next((k for k, label in ENCODER_CHOICES if label == v["encoder"]), "auto")
+        engine = next((k for k, label in ENGINE_CHOICES if label == v["engine"]), "auto")
         nas = v["nas"].strip() or "/media"
         local = v["local"].strip()
         server = v["server"].strip()
@@ -399,7 +410,7 @@ class SettingsWindow:
             server = ""
         return WorkerConfig(server=server, token=v["token"].strip(), name=v["name"].strip() or "Worker",
                             id=self.app.cfg.id, mappings=[Mapping(nas, local)] if local else [],
-                            encoder=encoder, temp_dir=v["temp"].strip(), pause_on_battery=v["battery"],
+                            encoder=encoder, engine=engine, temp_dir=v["temp"].strip(), pause_on_battery=v["battery"],
                             start_with_windows=v["startup"])
 
     def say(self, text: str, ok: bool | None = None) -> None:
@@ -497,6 +508,21 @@ def self_test(out_file: str) -> int:
         report["output_codec"] = result["video"][0]["codec"]
         report["mapping_example"] = to_local("/media/Movies/A (2000)/a.mkv", [Mapping("/media", r"\\nas\Plex")])
         code = 0 if report["output_codec"] == "hevc" else 1
+        from nativarr import handbrake
+        hb = handbrake.find()
+        report["handbrake"] = hb
+        if hb:  # the bundled HandBrake: encode the same clip, put its audio back, check the result
+            report["handbrake_version"] = handbrake.version(hb)
+            video, final = tmp / "hb.mkv", tmp / "hb-final.mkv"
+            r = subprocess.run(handbrake.video_command(hb, str(src), str(video), "x265", 24), capture_output=True,
+                               text=True, errors="replace", creationflags=probe.NO_WINDOW)
+            report["handbrake_exit"] = r.returncode
+            subprocess.run(handbrake.remux_command(converter.FFMPEG, str(video), str(src), str(final)),
+                           check=True, creationflags=probe.NO_WINDOW)
+            hbinfo = probe.probe(str(final))
+            report["handbrake_output"] = [hbinfo["video"][0]["codec"], len(hbinfo["audio"])]
+            if report["handbrake_output"] != ["hevc", 1]:
+                code = 1
     except Exception as e:  # report anything
         import traceback
         report["error"] = f"{e}\n{traceback.format_exc()}"

@@ -704,6 +704,10 @@ async function loadTimeline(id) {
   const ev = await api(`/api/jobs/${id}/events`);
   el.innerHTML = ev.length ? ev.map((e) => `<div class="tl ${e.level}"><span class="when">${new Date(e.at * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" })}</span><span>${esc(e.text).replace(/\n/g, "<br>")}</span></div>`).join("")
     : `<span class="muted">No timeline for this job (it ran before Nativarr 0.7.6).</span>`;
+  if (ev.some((e) => e.text.includes("worst sample's frame"))) {
+    el.insertAdjacentHTML("beforeend", `<figure class="qpic"><img src="/api/jobs/${id}/compare.jpg" alt="Converted frame next to the original" onerror="this.parentElement.remove()">
+      <figcaption>Worst sample: <b>converted</b> (left) and <b>original</b> (right). If they look the same, the check misjudged it; if not, the conversion really changed the picture there.</figcaption></figure>`);
+  }
 }
 async function loadJobs(quiet) {
   if (jobsLoading) return; jobsLoading = true;
