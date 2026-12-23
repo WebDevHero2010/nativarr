@@ -9,6 +9,7 @@ Run from a shell:  python -m nativarr.worker --server http://192.168.1.81:8484 -
 from __future__ import annotations
 
 import argparse
+import re
 import json
 import logging
 import os
@@ -25,7 +26,7 @@ from typing import Any, Callable
 
 import httpx
 
-from . import __version__, config, converter, probe
+from . import __version__, config, converter, handbrake, probe
 
 log = logging.getLogger("nativarr.worker")
 
@@ -52,6 +53,7 @@ class WorkerConfig:
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     mappings: list[Mapping] = field(default_factory=list)
     encoder: str = "auto"
+    engine: str = "auto"          # auto: HandBrake when it's installed (bundled in the Windows app), else ffmpeg
     temp_dir: str = ""            # empty: a folder in the user's temp directory
     pause_on_battery: bool = True
     start_with_windows: bool = True
@@ -164,6 +166,7 @@ class Worker:
         self.settings = config.Settings(encoder=cfg.encoder if cfg.encoder in converter.ENCODER_ORDER else "auto")
         self.encoders: list[str] = []
         self.hardware: list[str] = []
+        self.hb: str | None = None   # HandBrakeCLI, when it's used
 
     # -- state shown in the tray / logs
     def _set(self, status: str, detail: str, **extra: Any) -> None:
@@ -183,6 +186,12 @@ class Worker:
         self.hardware = ([f"{n} (NVENC)" for n in names] or list(converter.state.get("hardware") or []))
         if not self.hardware:
             self.hardware = [f"{platform.processor() or 'CPU'} (software x265)"]
+        if self.cfg.engine != "ffmpeg":
+            self.hb = handbrake.find()
+            if self.hb:
+                self.hardware.append(f"HandBrake {handbrake.version(self.hb) or ''}".strip())
+            elif self.cfg.engine == "handbrake":
+                log.warning("HandBrake was chosen but HandBrakeCLI wasn't found; using ffmpeg")
 
     def hello(self) -> dict[str, Any]:
         info = self.server.call("hello", id=self.cfg.id, name=self.cfg.name, version=__version__,
@@ -280,11 +289,16 @@ class Worker:
             return self._fail(jid, f"Not enough free space for the temporary file in {temp} "
                                    f"(needs about {need / 1e9:.1f} GB, {free / 1e9:.1f} GB free)")
         staged = os.path.join(os.path.dirname(src), job["staged_name"])
+        video_only = temp / f"job-{jid}.video.mkv"
+        used = encoder
+        deint = (0, 0)
         try:
             err = "ffmpeg failed"
             ok = False
             fix = job.get("kind") == "fix"
-            for cmd in converter.build_commands(src, str(tmp), encoder, settings, info, fix):
+            if self.hb:
+                ok, used, deint = self._with_handbrake(src, video_only, tmp, jid, encoder, settings, info)
+            for cmd in ([] if ok else converter.build_commands(src, str(tmp), encoder, settings, info, fix)):
                 code, err = self._encode(cmd, jid, info, encoder)
                 if code == 0:
                     ok = True
@@ -300,9 +314,10 @@ class Worker:
                 result = self._retry(lambda: self.server.call("too-big", job_id=jid, new_size=new))
                 self._set("idle", f"{name}: {result.get('message', 'kept the original')}", progress=None)
                 return
-            self._copy(tmp, staged, jid, encoder)
+            self._copy(tmp, staged, jid, used)
             self._set("working", f"{name}: the NAS is checking the result", progress=99.9)
-            result = self._retry(lambda: self.server.call("complete", job_id=jid, encoder=encoder))
+            result = self._retry(lambda: self.server.call("complete", job_id=jid, encoder=used,
+                                                          deinterlaced=deint[0], frames=deint[1]))
             self._set("idle", f"{name}: {result.get('message') or result.get('status')}", progress=None)
             self.state["last"] = {"name": name, "status": result.get("status"), "message": result.get("message")}
             self._remove(str(tmp))  # the NAS has its copy; free the temp space before the next job
@@ -321,6 +336,92 @@ class Worker:
             self._fail(jid, f"File error: {e}")
         finally:
             self._remove(str(tmp))
+            self._remove(str(video_only))
+
+    def _with_handbrake(self, src: str, video_only: Path, out: Path, jid: int, encoder: str,
+                        settings: config.Settings, info: dict) -> tuple[bool, str, tuple[int, int]]:
+        """Encode the video with HandBrake, then put the original's other tracks back with ffmpeg.
+        Returns (worked, encoder label, (frames deinterlaced, total frames))."""
+        hb_enc = handbrake.encoder_for(encoder, info)
+        used = handbrake.label(hb_enc)
+        self._note(jid, f"Encoding the video with {used}, deinterlacing any frames that show combing")
+        cmd = handbrake.video_command(self.hb, src, str(video_only), hb_enc, settings.quality)  # type: ignore[arg-type]
+        code, err, log_text = self._run_handbrake(cmd, jid, used, info)
+        if code != 0 or not video_only.exists():
+            self._note(jid, f"HandBrake couldn't encode it ({err}); using ffmpeg instead", "warning")
+            return False, encoder, (0, 0)
+        deint = handbrake.deinterlaced(log_text)
+        if deint[0]:
+            self._note(jid, f"HandBrake found combing in {deint[0]:,} of {deint[1]:,} frames and deinterlaced them")
+        self._set("working", "Putting the original audio and subtitles back", progress=ENCODE_SHARE)
+        r = subprocess.run(handbrake.remux_command(converter.FFMPEG, str(video_only), src, str(out)),
+                           capture_output=True, text=True, errors="replace", creationflags=probe.NO_WINDOW)
+        self._remove(str(video_only))
+        if r.returncode != 0:
+            self._note(jid, f"Putting the tracks back failed ({r.stderr.strip()[-300:]}); using ffmpeg instead",
+                       "warning")
+            return False, encoder, (0, 0)
+        return True, used, deint
+
+    def _note(self, jid: int, text: str, level: str = "info") -> None:
+        """A line for the job's timeline on the NAS."""
+        log.info("Job %s: %s", jid, text)
+        try:
+            self.server.call("progress", job_id=jid, progress=None, message=text, event=text, level=level)
+        except ServerError as e:
+            log.warning("Couldn't send a timeline note: %s", e)
+
+    def _run_handbrake(self, cmd: list[str], jid: int, used: str, info: dict) -> tuple[int, str, str]:
+        import psutil
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                encoding="utf-8", errors="replace", creationflags=probe.NO_WINDOW)
+        handle = psutil.Process(proc.pid)
+        try:
+            handle.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 10)
+        except (psutil.Error, AttributeError):
+            pass
+        lines: list[str] = []
+
+        def read_err():  # HandBrake's log; the end has the summary (frames deinterlaced, errors)
+            for line in proc.stderr:  # type: ignore[union-attr]
+                lines.append(line.rstrip())
+                del lines[:-400]
+
+        threading.Thread(target=read_err, daemon=True).start()
+        name = os.path.basename(cmd[cmd.index("-i") + 1])
+        duration = float(info.get("duration") or 0)
+        last, pct = 0.0, 0.0
+        share = ENCODE_SHARE - 3  # the last few percent: putting the tracks back
+        try:
+            for line in proc.stdout:  # type: ignore[union-attr]  (text mode turns HandBrake's \r into lines)
+                got = handbrake.progress(line)
+                if not got:
+                    continue
+                p, fps, eta = got
+                pct = p * share / 100
+                if self.stop_event.is_set():
+                    raise Cancelled("Worker stopped")
+                if time.time() - last < REPORT_EVERY:
+                    continue
+                last = time.time()
+                note = used
+                if fps and duration:
+                    source_fps = float((info.get("video") or [{}])[0].get("fps") or 0) or 24
+                    note += f" · {fps / source_fps:.1f}×"
+                if eta:
+                    note += f" · about {converter._eta(eta)} left"
+                self._set("working", f"{name}: {pct:.0f}%", progress=pct)
+                action = self._report(jid, pct, note, used)
+                hold = self._local_hold()
+                if action == "pause" or hold:
+                    self._pause(handle, jid, pct, used, hold)
+        except BaseException:
+            self._kill(proc, handle)
+            raise
+        proc.wait()
+        text = "\n".join(lines)
+        errors = [ln for ln in lines if re.search(r"error|failed|invalid", ln, re.I)]
+        return proc.returncode, ("; ".join(errors[-3:]) or f"exit code {proc.returncode}"), text
 
     def _retry(self, call: Callable[[], dict[str, Any]], tries: int = 4) -> dict[str, Any]:
         """After hours of encoding, don't lose the result to a short network hiccup."""

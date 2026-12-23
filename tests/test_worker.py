@@ -369,3 +369,39 @@ def test_lost_lease_is_explained(setup):
     remote.reap()
     events = setup["client"].get(f"/api/jobs/{job['id']}/events").json()
     assert events[-1]["level"] == "warning" and "hadn't reported for 3 minutes" in events[-1]["text"]
+
+
+@pytest.mark.skipif(not __import__("nativarr.handbrake", fromlist=["find"]).find(), reason="HandBrakeCLI not installed")
+def test_worker_encodes_with_handbrake(setup):
+    """HandBrake encodes the video (deinterlacing combed frames); the original's other tracks are copied back."""
+    import subprocess
+    from nativarr import converter, db, handbrake, probe, scanner
+    movies = setup["movies"]
+    src = movies / "Tele (2011)" / "Tele (2011).mkv"
+    src.parent.mkdir(parents=True)
+    srt = movies / "sub.srt"
+    srt.write_text("1\n00:00:00,500 --> 00:00:02,000\nHello\n")
+    subprocess.run([converter.FFMPEG, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=720x480:rate=60000/1001:duration=4",
+                    "-f", "lavfi", "-i", "sine=duration=4", "-i", str(srt),
+                    "-vf", "tinterlace=interleave_top,fieldorder=tff", "-c:v", "libx264", "-flags", "+ildct+ilme",
+                    "-b:v", "8M", "-c:a", "aac", "-c:s", "srt", "-map", "0", "-map", "1", "-map", "2", str(src)], check=True)
+    srt.unlink()
+    from nativarr import config
+    config.save(config.load().model_copy(update={"quality_check": "keep", "quality_min": 80}))
+    db.execute("DELETE FROM files")
+    scanner.run_scan()
+    f = db.one("SELECT * FROM files WHERE path LIKE '%Tele%'")
+    converter.enqueue([f["id"]])
+    w = setup["worker"]
+    w.hb = handbrake.find()
+    job = _claim(w)
+    w.run_job(job)
+    j = _settled()
+    assert j["status"] == "done", j
+    row = db.one("SELECT encoder FROM jobs WHERE id=?", (job["id"],))
+    assert row["encoder"].startswith("HandBrake"), row
+    info = probe.probe(str(src))
+    assert info["video"][0]["codec"] == "hevc" and len(info["audio"]) == 1 and len(info["subtitles"]) == 1
+    text = " | ".join(e["text"] for e in setup["client"].get(f"/api/jobs/{job['id']}/events").json())
+    assert "found combing" in text and "deinterlaced the same way" in text and "Picture quality" in text, text
+    assert db.one("SELECT quality FROM jobs WHERE id=?", (job["id"],))["quality"]

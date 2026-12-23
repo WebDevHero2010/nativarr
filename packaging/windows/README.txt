@@ -17,6 +17,11 @@ Settings and the log are in %APPDATA%\Nativarr Worker.
 
 More help: https://github.com/WebDevHero2010/nativarr#remote-workers
 
+HandBrake (in the "handbrake" folder) encodes the video by default. It is a
+separate program under the GPL; see https://handbrake.fr and its source at
+https://github.com/HandBrake/HandBrake. Choose "ffmpeg only" in the worker's
+settings to convert without it.
+
 ffmpeg (in the "ffmpeg" folder) is a separate program under the GPL; see
 ffmpeg\LICENSE.txt. Its source is at https://ffmpeg.org and the build comes
 from https://github.com/BtbN/FFmpeg-Builds.

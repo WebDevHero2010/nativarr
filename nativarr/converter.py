@@ -617,7 +617,13 @@ def finalize(job: dict[str, Any], src: str, info: dict, produced: str, s: config
         db.execute("UPDATE jobs SET message=? WHERE id=?", ("Checking picture quality", jid))
         pictures = config.CONFIG_DIR / "quality"
         pictures.mkdir(parents=True, exist_ok=True)
-        q = quality.compare(FFMPEG, src, produced, info, str(pictures / f"job-{jid}.jpg"))
+        # If the encode was deinterlaced (HandBrake found combing), compare with a deinterlaced original, so
+        # removing the combing isn't counted as damage.
+        deint = int(job.get("deinterlaced") or 0)
+        ref_filter = quality.DEINTERLACE if deint and deint * 50 >= max(1, int(job.get("frames") or 0)) else ""
+        if ref_filter:
+            event(jid, "The encode was deinterlaced, so the original is deinterlaced the same way for the comparison")
+        q = quality.compare(FFMPEG, src, produced, info, str(pictures / f"job-{jid}.jpg"), ref_filter)
         if not q:
             event(jid, "The picture quality couldn't be measured, so the check was skipped", "warning")
         if q:

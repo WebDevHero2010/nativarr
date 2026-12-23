@@ -183,7 +183,7 @@ How it behaves:
 
 ### Windows app
 
-Works with NVIDIA (NVENC), AMD (AMF) and Intel (Quick Sync) graphics, and falls back to software x265 without one. ffmpeg is included.
+Works with NVIDIA (NVENC), AMD (AMF) and Intel (Quick Sync) graphics, and falls back to software x265 without one. [HandBrake](https://handbrake.fr) and ffmpeg are included. HandBrake encodes the video: it checks every frame for combing and deinterlaces only the frames that need it, which matters for TV masters and older Blu-rays (VC-1, MPEG-2). The original's audio, subtitles, fonts and chapters are then copied back untouched with ffmpeg. You can switch to "ffmpeg only" in the worker's settings. Any worker with HandBrakeCLI installed uses it the same way.
 
 1. On the PC, install the latest graphics driver, and check that the media share opens in File Explorer without asking for a password (for example `\\192.168.1.81\Plex`). Tick **Remember my credentials** if Windows asks.
 2. Download **Nativarr-Worker-Windows-x64.zip** from the [latest release](https://github.com/WebDevHero2010/nativarr/releases/latest), unzip it somewhere permanent (for example `Documents\Nativarr Worker`), and run `Nativarr Worker.exe`. If Windows shows **Windows protected your PC**, click **More info** → **Run anyway**. The app isn't code-signed, which is why that warning appears.

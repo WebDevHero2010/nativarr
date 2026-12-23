@@ -37,6 +37,17 @@ jobs:
           .\ffmpeg\ffmpeg.exe -hide_banner -encoders | Select-String "hevc_(nvenc|amf|qsv)|libx265"
           .\ffmpeg\ffmpeg.exe -hide_banner -filters | Select-String " (libvmaf|ssim) "
 
+      - name: Get HandBrakeCLI for Windows (official build)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download -R HandBrake/HandBrake -p "HandBrakeCLI-*-win-x86_64.zip" -O handbrake.zip
+          Expand-Archive handbrake.zip -DestinationPath handbrake-dl
+          $exe = Get-ChildItem handbrake-dl -Recurse -Filter HandBrakeCLI.exe | Select-Object -First 1
+          New-Item -ItemType Directory handbrake | Out-Null
+          Copy-Item "$($exe.DirectoryName)\*" handbrake\ -Recurse
+          .\handbrake\HandBrakeCLI.exe --version
+
       - name: Install
         run: pip install -r packaging/windows/requirements.txt pytest
 
@@ -58,6 +69,7 @@ jobs:
             packaging/windows/worker_main.py
           $app = "dist\Nativarr Worker"
           Copy-Item -Recurse ffmpeg "$app\ffmpeg"
+          Copy-Item -Recurse handbrake "$app\handbrake"
           Copy-Item packaging\windows\README.txt "$app\README.txt"
           Copy-Item LICENSE "$app\LICENSE.txt"
 

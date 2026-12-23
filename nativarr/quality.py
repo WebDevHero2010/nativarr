@@ -43,7 +43,10 @@ def samples(duration: float) -> list[tuple[float, float]]:
     return [(round(duration * f, 2), SAMPLE_SECONDS) for f in SAMPLE_AT]
 
 
-def _graph(kind: str, height: int, ten_bit: bool, skip: int = 0) -> str:
+DEINTERLACE = "bwdif=mode=send_frame:deint=all"  # for the original, when the encode was deinterlaced
+
+
+def _graph(kind: str, height: int, ten_bit: bool, skip: int = 0, ref_filter: str = "") -> str:
     """The comparison filter. skip: frames to drop from the start of the original's window, so both line up."""
     fmt = "yuv420p10le" if ten_bit else "yuv420p"
     # Compare at 1080p at most: faster on a NAS, and what the VMAF model is made for.
@@ -53,7 +56,8 @@ def _graph(kind: str, height: int, ten_bit: bool, skip: int = 0) -> str:
     # shortest=1: the original's window is longer than the sample; stop when the sample ends instead of
     # comparing its last frame with the rest of the window.
     metric = "libvmaf=n_threads=4:n_subsample=2:shortest=1" if kind == "vmaf" else "ssim=shortest=1"
-    return f"[0:v]{prep}[d];[1:v]{trim}{prep}[r];[d][r]{metric}"
+    ref = f"{ref_filter}," if ref_filter else ""
+    return f"[0:v]{prep}[d];[1:v]{trim}{ref}{prep}[r];[d][r]{metric}"
 
 
 def _parse(kind: str, text: str) -> float | None:
@@ -146,7 +150,8 @@ def snapshot(ffmpeg: str, original: str, converted: str, start: float, ref_start
         return False
 
 
-def compare(ffmpeg: str, original: str, converted: str, info: dict, picture: str | None = None) -> dict | None:
+def compare(ffmpeg: str, original: str, converted: str, info: dict, picture: str | None = None,
+            ref_filter: str = "") -> dict | None:
     """Score the converted file against the original. None if it couldn't be measured.
     Uses NATIVARR_QUALITY_FFMPEG (the Docker image's VMAF-capable build) when it's there."""
     extra = os.environ.get("NATIVARR_QUALITY_FFMPEG")
@@ -168,7 +173,7 @@ def compare(ffmpeg: str, original: str, converted: str, info: dict, picture: str
             drifts.append(drift(dist_t, ref_t, skip))
         offsets.append(skip - round((start - ref_start) * fps))
         where.append((start, ref_start, skip, len(dist_t) or int(length * fps)))
-        score = _measure(ffmpeg, kind, _graph(kind, height, ten_bit, skip), original, converted,
+        score = _measure(ffmpeg, kind, _graph(kind, height, ten_bit, skip, ref_filter), original, converted,
                          start, length, ref_start, ref_length)
         if score is None:
             return None

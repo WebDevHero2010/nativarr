@@ -750,13 +750,14 @@ def worker_claim(request: Request, data: dict = Body(...)):
 def worker_progress(request: Request, data: dict = Body(...)):
     pct = data.get("progress")
     return _worker_call(request, remote.progress, str(data.get("worker_id", "")), int(data.get("job_id", 0)),
-                        float(pct) if pct is not None else None, data.get("message"), data.get("encoder"))
+                        float(pct) if pct is not None else None, data.get("message"), data.get("encoder"),
+                        data.get("event"), str(data.get("level") or "info"))
 
 
 @app.post("/api/worker/complete")
 def worker_complete(request: Request, data: dict = Body(...)):
     return _worker_call(request, remote.complete, str(data.get("worker_id", "")), int(data.get("job_id", 0)),
-                        data.get("encoder"))
+                        data.get("encoder"), int(data.get("deinterlaced") or 0), int(data.get("frames") or 0))
 
 
 @app.post("/api/worker/too-big")
