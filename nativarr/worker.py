@@ -20,6 +20,7 @@ import subprocess
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -130,6 +131,14 @@ class Server:
 
 # ---------------------------------------------------------------- the worker
 
+def _version(text: str) -> tuple[int, ...]:
+    """'0.8.3' -> (0, 8, 3); anything odd -> (0,)."""
+    try:
+        return tuple(int(x) for x in re.findall(r"\d+", text)[:3]) or (0,)
+    except ValueError:
+        return (0,)
+
+
 def gpu_names() -> list[str]:
     try:
         out = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True,
@@ -169,6 +178,7 @@ class Worker:
         self.hardware: list[str] = []
         self.hb: str | None = None   # HandBrakeCLI, when it's used
         self._paused_now = False     # while ffmpeg/HandBrake is frozen on purpose
+        self.server_version = "0"
 
     # -- state shown in the tray / logs
     def _set(self, status: str, detail: str, **extra: Any) -> None:
@@ -199,6 +209,7 @@ class Worker:
         info = self.server.call("hello", id=self.cfg.id, name=self.cfg.name, version=__version__,
                                 platform=f"{platform.system()} {platform.release()}",
                                 hardware=self.hardware, encoders=self.encoders)
+        self.server_version = str(info.get("server_version") or "0")
         missing = [p for p in info.get("libraries", []) if not self._exists(to_local(p, self.cfg.mappings))]
         if missing:
             where = to_local(missing[0], self.cfg.mappings)
@@ -298,8 +309,14 @@ class Worker:
             err = "ffmpeg failed"
             ok = False
             fix = job.get("kind") == "fix"
+            send_video = False
             if self.hb:
-                ok, used, deint = self._with_handbrake(src, video_only, tmp, jid, encoder, settings, info)
+                # Nativarr 0.8.3+ puts the original's other tracks back itself (it has the original on its own
+                # disk), so only the new video crosses the network.
+                send_video = _version(self.server_version) >= (0, 8, 3)
+                ok, used, deint = self._with_handbrake(src, video_only, tmp, jid, encoder, settings, info,
+                                                       remux_here=not send_video)
+                send_video = send_video and ok
             for cmd in ([] if ok else converter.build_commands(src, str(tmp), encoder, settings, info, fix)):
                 code, err = self._encode(cmd, jid, info, encoder)
                 if code == 0:
@@ -309,17 +326,32 @@ class Worker:
             if not ok:
                 return self._fail(jid, err or "ffmpeg failed")
 
-            old, new = os.path.getsize(src), os.path.getsize(tmp)
+            old = os.path.getsize(src)
+            if send_video:  # estimate the finished size: new video + the original's other tracks
+                v = (info.get("video") or [{}])[0]
+                old_video = int((v.get("bitrate") or 0) * float(info.get("duration") or 0) / 8)
+                new = os.path.getsize(video_only) + (old - old_video if old_video else 0)
+                if not old_video:
+                    new = 0  # can't tell; the NAS decides
+            else:
+                new = os.path.getsize(tmp)
             limit = (old * float(job.get("max_growth", 1.15)) if fix
                      else old * (1 - float(job.get("min_savings_percent", 20)) / 100))
             if new > limit:
                 result = self._retry(lambda: self.server.call("too-big", job_id=jid, new_size=new))
                 self._set("idle", f"{name}: {result.get('message', 'kept the original')}", progress=None)
                 return
-            self._copy(tmp, staged, jid, used)
+            if send_video:
+                video_staged = os.path.join(os.path.dirname(src), job.get("video_staged_name") or
+                                            f".nativarr-job{jid}.video.part.mkv")
+                staged = video_staged  # cleaned up on cancel/failure below
+                self._copy(video_only, video_staged, jid, used)
+            else:
+                self._copy(tmp, staged, jid, used)
             self._set("working", f"{name}: the NAS is checking the result", progress=99.9)
             result = self._retry(lambda: self.server.call("complete", job_id=jid, encoder=used,
-                                                          deinterlaced=deint[0], frames=deint[1]))
+                                                          deinterlaced=deint[0], frames=deint[1],
+                                                          video_only=send_video))
             self._set("idle", f"{name}: {result.get('message') or result.get('status')}", progress=None)
             self.state["last"] = {"name": name, "status": result.get("status"), "message": result.get("message")}
             self._remove(str(tmp))  # the NAS has its copy; free the temp space before the next job
@@ -341,7 +373,8 @@ class Worker:
             self._remove(str(video_only))
 
     def _with_handbrake(self, src: str, video_only: Path, out: Path, jid: int, encoder: str,
-                        settings: config.Settings, info: dict) -> tuple[bool, str, tuple[int, int]]:
+                        settings: config.Settings, info: dict,
+                        remux_here: bool = True) -> tuple[bool, str, tuple[int, int]]:
         """Encode the video with HandBrake, then put the original's other tracks back with ffmpeg.
         Returns (worked, encoder label, (frames deinterlaced, total frames))."""
         hb_enc = handbrake.encoder_for(encoder, info)
@@ -355,15 +388,45 @@ class Worker:
         deint = handbrake.deinterlaced(log_text)
         if deint[0]:
             self._note(jid, f"HandBrake found combing in {deint[0]:,} of {deint[1]:,} frames and deinterlaced them")
-        self._set("working", "Putting the original audio and subtitles back", progress=ENCODE_SHARE)
-        r = subprocess.run(handbrake.remux_command(converter.FFMPEG, str(video_only), src, str(out)),
-                           capture_output=True, text=True, errors="replace", creationflags=probe.NO_WINDOW)
+        if not remux_here:
+            return True, used, deint  # the NAS puts the other tracks back
+        # Older Nativarr on the NAS: put the tracks back here. This reads the whole original again, which can
+        # take many minutes on a big file, so keep reporting meanwhile (or the NAS thinks this worker is gone).
+        self._set("working", "Putting the original audio and subtitles back", progress=ENCODE_SHARE - 3)
+        with self._heartbeat(jid, ENCODE_SHARE - 3, "Putting the original audio and subtitles back", used):
+            r = subprocess.run(handbrake.remux_command(converter.FFMPEG, str(video_only), src, str(out)),
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
+                               creationflags=probe.NO_WINDOW)
         self._remove(str(video_only))
         if r.returncode != 0:
             self._note(jid, f"Putting the tracks back failed ({r.stderr.strip()[-300:]}); using ffmpeg instead",
                        "warning")
             return False, encoder, (0, 0)
         return True, used, deint
+
+    @contextmanager
+    def _heartbeat(self, jid: int, pct: float, message: str, encoder: str):
+        """Keep reporting during a long step that has no progress of its own, so the job's lease stays alive.
+        If the NAS takes the job back meanwhile, the step's result is dropped afterwards."""
+        stop = threading.Event()
+        cancelled: list[str] = []
+
+        def beat():
+            while not stop.wait(REPORT_EVERY):
+                try:
+                    self._report(jid, pct, message, encoder)
+                except Cancelled as e:
+                    cancelled.append(str(e))
+                    return
+        t = threading.Thread(target=beat, daemon=True, name="heartbeat")
+        t.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            t.join(timeout=REPORT_EVERY + 5)
+        if cancelled:
+            raise Cancelled(cancelled[0])
 
     def _note(self, jid: int, text: str, level: str = "info") -> None:
         """A line for the job's timeline on the NAS."""

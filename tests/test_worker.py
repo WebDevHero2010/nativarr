@@ -51,7 +51,7 @@ def _settled(timeout=30):
     from nativarr import db
     for _ in range(int(timeout * 10)):
         j = db.one("SELECT status, message FROM jobs ORDER BY id DESC LIMIT 1")
-        if not (j and j["status"] == "running" and (j["message"] or "").startswith("Checking")):
+        if not (j and j["status"] == "running" and (j["message"] or "").startswith(("Checking", "Putting"))):
             return j
         time.sleep(0.1)
     return j
@@ -368,7 +368,7 @@ def test_lost_lease_is_explained(setup):
     db.execute("UPDATE jobs SET lease_until=?", (time.time() - 1,))
     remote.reap()
     events = setup["client"].get(f"/api/jobs/{job['id']}/events").json()
-    assert events[-1]["level"] == "warning" and "hadn't reported for 3 minutes" in events[-1]["text"]
+    assert events[-1]["level"] == "warning" and "hadn't reported for 10 minutes" in events[-1]["text"]
 
 
 @pytest.mark.skipif(not __import__("nativarr.handbrake", fromlist=["find"]).find(), reason="HandBrakeCLI not installed")
@@ -404,7 +404,36 @@ def test_worker_encodes_with_handbrake(setup):
     assert info["video"][0]["codec"] == "hevc" and len(info["audio"]) == 1 and len(info["subtitles"]) == 1
     text = " | ".join(e["text"] for e in setup["client"].get(f"/api/jobs/{job['id']}/events").json())
     assert "found combing" in text and "deinterlaced the same way" in text and "Picture quality" in text, text
+    assert "Putting the original audio, subtitles and chapters back (on the NAS" in text, text
     assert db.one("SELECT quality FROM jobs WHERE id=?", (job["id"],))["quality"]
+    assert not [p for p in os.listdir(src.parent) if p.startswith(".nativarr")]   # nothing left behind
+
+
+@pytest.mark.skipif(not __import__("nativarr.handbrake", fromlist=["find"]).find(), reason="HandBrakeCLI not installed")
+def test_handbrake_with_older_nas_puts_tracks_back_on_worker(setup, monkeypatch):
+    """Against a NAS older than 0.8.3 the worker remuxes itself, and keeps reporting while it does."""
+    from nativarr import converter, db, handbrake, probe, worker
+    w = setup["worker"]
+    w.hb = handbrake.find()
+    _queue()
+    job = _claim(w)
+    w.server_version = "0.8.2"
+    monkeypatch.setattr(worker, "REPORT_EVERY", 0.2)
+    beats = []
+    real_report = w._report
+    monkeypatch.setattr(w, "_report", lambda *a, **k: beats.append(a[2]) or real_report(*a, **k))
+    real_run = subprocess_run = __import__("subprocess").run
+
+    def slow_remux(cmd, *a, **k):  # the remux takes a while (big file over the network)
+        if "-map_chapters" in cmd:
+            time.sleep(1.2)
+        return real_run(cmd, *a, **k)
+    monkeypatch.setattr(worker.subprocess, "run", slow_remux)
+    w.run_job(job)
+    assert _settled()["status"] == "done"
+    assert beats.count("Putting the original audio and subtitles back") >= 2   # heartbeat during the remux
+    info = probe.probe(db.one("SELECT path FROM files")["path"])
+    assert info["video"][0]["codec"] == "hevc" and len(info["audio"]) == 1
 
 
 def test_silent_handbrake_is_stopped(setup, monkeypatch):
