@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import secrets
+import subprocess
 import threading
 import time
 from typing import Any
@@ -18,7 +19,7 @@ from . import __version__, config, converter, db, probe
 
 log = logging.getLogger("nativarr.remote")
 
-LEASE_SECONDS = 180       # a worker that hasn't reported for this long loses its job
+LEASE_SECONDS = 600       # a worker that hasn't reported for this long loses its job (workers report every 5 s)
 ONLINE_SECONDS = 90       # a worker counts as online if it checked in this recently
 STAGED_PREFIX = ".nativarr-job"
 _lock = threading.Lock()  # one claim at a time, so two workers never get the same job
@@ -65,11 +66,21 @@ def staged_path(job_id: int, src: str) -> str:
     return os.path.join(os.path.dirname(src), staged_name(job_id, src))
 
 
+def video_staged_name(job_id: int) -> str:
+    """Where a worker that sends only the new video (HandBrake) writes it; the NAS adds the other tracks."""
+    return f"{STAGED_PREFIX}{job_id}.video.part.mkv"
+
+
+def video_staged_path(job_id: int, src: str) -> str:
+    return os.path.join(os.path.dirname(src), video_staged_name(job_id))
+
+
 def _remove_staged(job_id: int, src: str) -> None:
-    try:
-        os.remove(staged_path(job_id, src))
-    except OSError:
-        pass
+    for path in (staged_path(job_id, src), video_staged_path(job_id, src)):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 def _worker(wid: str) -> dict[str, Any]:
@@ -181,6 +192,7 @@ def claim(wid: str) -> dict[str, Any]:
             _touch(wid, f"Converting {os.path.basename(src)}", job["id"])
             converter.event(job["id"], f"Sent to {w['name']}")
             return {"job": {"id": job["id"], "path": src, "staged_name": staged_name(job["id"], src),
+                            "video_staged_name": video_staged_name(job["id"]),
                             "kind": job["kind"] or "convert", "max_growth": converter.FIX_MAX_GROWTH,
                             "quality": s.quality, "min_savings_percent": s.min_savings_percent,
                             "size": os.path.getsize(src)}}
@@ -244,7 +256,7 @@ def progress(wid: str, job_id: int, pct: float | None, message: str | None, enco
 
 
 def complete(wid: str, job_id: int, encoder: str | None = None, deinterlaced: int = 0,
-             frames: int = 0) -> dict[str, Any]:
+             frames: int = 0, video_only: bool = False) -> dict[str, Any]:
     """The worker has written its result next to the original. The NAS checks it and swaps it in, in the
     background: the quality check on a long movie can take many minutes on a NAS, and the worker shouldn't
     sit waiting (and look gone) meanwhile. While the NAS checks, the job has no lease, so it isn't taken
@@ -254,7 +266,7 @@ def complete(wid: str, job_id: int, encoder: str | None = None, deinterlaced: in
     if not job:
         raise WorkerError("The NAS took this job back, so the result wasn't used")
     src = job["path"]
-    produced = staged_path(job_id, src)
+    produced = video_staged_path(job_id, src) if video_only else staged_path(job_id, src)
     if not os.path.exists(produced):
         db.execute("UPDATE jobs SET status='failed', message=?, finished_at=?, progress=0, lease_until=NULL "
                    "WHERE id=?", (f"{w['name']} finished, but its file didn't reach the NAS", db.now(), job_id))
@@ -268,7 +280,8 @@ def complete(wid: str, job_id: int, encoder: str | None = None, deinterlaced: in
     if started:
         converter.event(job_id, f"{w['name']} finished encoding" + (f" with {converter.ENCODER_NAMES.get(encoder, encoder)}" if encoder else "")
                         + " and copied the result next to the original")
-        job = {**dict(job), "deinterlaced": int(deinterlaced or 0), "frames": int(frames or 0)}
+        job = {**dict(job), "deinterlaced": int(deinterlaced or 0), "frames": int(frames or 0),
+               "video_only": bool(video_only)}
         threading.Thread(target=_finish_remote, args=(job, w, wid, produced), daemon=True,
                          name=f"check-{job_id}").start()
     return {"status": "checking", "message": "Sent back; the NAS is checking it before it replaces the original"}
@@ -290,6 +303,23 @@ def _finish_remote(job: dict[str, Any], w: dict[str, Any], wid: str, produced: s
 
     try:
         info = probe.probe(src)
+        if job.get("video_only"):  # put the original's audio, subtitles, fonts and chapters back, here on the NAS
+            from . import handbrake
+            converter.event(job_id, "Putting the original audio, subtitles and chapters back (on the NAS, where "
+                                    "the original is)")
+            db.execute("UPDATE jobs SET message=? WHERE id=?", ("Putting the original tracks back", job_id))
+            full = staged_path(job_id, src)
+            r = subprocess.run(handbrake.remux_command(converter.FFMPEG, produced, src, full),
+                               capture_output=True, text=True, errors="replace")
+            try:
+                os.remove(produced)
+            except OSError:
+                pass
+            if r.returncode != 0 or not os.path.exists(full):
+                _remove_staged(job_id, src)
+                return finish("failed", "Putting the original tracks back failed: "
+                                        + converter.ffmpeg_error(r.returncode, r.stderr.splitlines()))
+            produced = full
         converter.finalize(job, src, info, produced, s, False, finish, staged=True)
     except probe.ProbeError as e:
         _remove_staged(job_id, src)
