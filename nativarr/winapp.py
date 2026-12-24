@@ -121,6 +121,23 @@ def set_start_with_windows(on: bool) -> None:
                 pass
 
 
+def repair_startup_entry() -> None:
+    """If "start when I sign in" points at another copy of the worker (an old unzipped one in Downloads, say),
+    point it at this one. Doesn't create the entry: that's the installer's or the settings window's job."""
+    if os.name != "nt" or not getattr(sys, "frozen", False):
+        return
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
+            current, _ = winreg.QueryValueEx(key, APP_NAME)
+            wanted = f'"{sys.executable}"'
+            if current.strip().lower() != wanted.lower():
+                winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, wanted)
+                log.info("Startup entry moved from %s to %s", current, wanted)
+    except OSError:
+        pass  # no entry: the person didn't ask to start with Windows
+
+
 def already_running() -> bool:
     if os.name != "nt":
         return False
@@ -544,6 +561,7 @@ def main() -> None:
         message_box(f"{APP_NAME} is already running. Look for its icon in the taskbar's notification area "
                     "(click the ^ arrow if you don't see it).")
         return
+    repair_startup_entry()
     try:
         App().run()
     except Exception:

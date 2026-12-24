@@ -4,9 +4,11 @@ Nativarr Worker for Windows
 Converts videos for Nativarr on your NAS using this PC's graphics card
 (NVIDIA NVENC, AMD AMF or Intel Quick Sync; software x265 otherwise).
 
-1. Run "Nativarr Worker.exe". If Windows shows "Windows protected your PC",
-   click "More info" and then "Run anyway". The app isn't code-signed,
-   which is why that warning appears.
+1. This is the portable copy: run "Nativarr Worker.exe" from a folder you'll
+   keep (not Downloads). Most people should use Nativarr-Worker-Setup.exe
+   instead, which installs it properly. If Windows shows "Windows protected
+   your PC", click "More info" and then "Run anyway". The app isn't
+   code-signed, which is why that warning appears.
 2. In Nativarr, open Convert > Remote workers > Add a worker. Copy the
    address and the token into the worker's settings window.
 3. Set "Same folder on this PC" to the network share that holds your
