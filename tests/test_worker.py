@@ -405,3 +405,17 @@ def test_worker_encodes_with_handbrake(setup):
     text = " | ".join(e["text"] for e in setup["client"].get(f"/api/jobs/{job['id']}/events").json())
     assert "found combing" in text and "deinterlaced the same way" in text and "Picture quality" in text, text
     assert db.one("SELECT quality FROM jobs WHERE id=?", (job["id"],))["quality"]
+
+
+def test_silent_handbrake_is_stopped(setup, monkeypatch):
+    """A HandBrake that hangs without printing anything must not stall the worker forever."""
+    import sys
+    from nativarr import worker
+    monkeypatch.setattr(worker, "HANDBRAKE_SILENCE", 2)
+    w = setup["worker"]
+    _queue()
+    job = _claim(w)
+    cmd = [sys.executable, "-c", "import time; time.sleep(120)", "-i", "stuck.mkv"]
+    t0 = time.time()
+    code, err, _ = w._run_handbrake(cmd, job["id"], "HandBrake (x265)", {"duration": 10, "video": [{"fps": 24}]})
+    assert code != 0 and time.time() - t0 < 30

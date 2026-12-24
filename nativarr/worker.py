@@ -33,6 +33,7 @@ log = logging.getLogger("nativarr.worker")
 REPORT_EVERY = 5.0        # seconds between progress reports (each one renews the job's lease)
 IDLE_WAIT = 30.0          # seconds between asks when there's nothing to do
 PAUSE_POLL = 10.0         # seconds between checks while paused
+HANDBRAKE_SILENCE = 600   # seconds without any HandBrake output before it's treated as stuck
 COPY_CHUNK = 8 * 1024 * 1024
 ENCODE_SHARE = 95.0       # the progress bar's first 95% is encoding, the rest copying to the NAS
 
@@ -167,6 +168,7 @@ class Worker:
         self.encoders: list[str] = []
         self.hardware: list[str] = []
         self.hb: str | None = None   # HandBrakeCLI, when it's used
+        self._paused_now = False     # while ffmpeg/HandBrake is frozen on purpose
 
     # -- state shown in the tray / logs
     def _set(self, status: str, detail: str, **extra: Any) -> None:
@@ -373,8 +375,8 @@ class Worker:
 
     def _run_handbrake(self, cmd: list[str], jid: int, used: str, info: dict) -> tuple[int, str, str]:
         import psutil
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                encoding="utf-8", errors="replace", creationflags=probe.NO_WINDOW)
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, encoding="utf-8", errors="replace", creationflags=probe.NO_WINDOW)
         handle = psutil.Process(proc.pid)
         try:
             handle.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 10)
@@ -388,12 +390,24 @@ class Worker:
                 del lines[:-400]
 
         threading.Thread(target=read_err, daemon=True).start()
+        heard = [time.time()]  # last time HandBrake printed anything
+
+        def watchdog():  # a HandBrake that goes silent (stuck on a damaged file) must not stall the worker
+            while proc.poll() is None:
+                if not self._paused_now and time.time() - heard[0] > HANDBRAKE_SILENCE:
+                    log.warning("HandBrake printed nothing for %d minutes; stopping it", HANDBRAKE_SILENCE // 60)
+                    self._kill(proc, handle)
+                    return
+                time.sleep(5)
+
+        threading.Thread(target=watchdog, daemon=True).start()
         name = os.path.basename(cmd[cmd.index("-i") + 1])
         duration = float(info.get("duration") or 0)
         last, pct = 0.0, 0.0
         share = ENCODE_SHARE - 3  # the last few percent: putting the tracks back
         try:
             for line in proc.stdout:  # type: ignore[union-attr]  (text mode turns HandBrake's \r into lines)
+                heard[0] = time.time()
                 got = handbrake.progress(line)
                 if not got:
                     continue
@@ -467,8 +481,8 @@ class Worker:
         duration = float(info.get("duration") or 0)
         fps = float((info.get("video") or [{}])[0].get("fps") or 0)
         name = os.path.basename(cmd[cmd.index("-i") + 1])
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                encoding="utf-8", errors="replace", creationflags=probe.NO_WINDOW)
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, encoding="utf-8", errors="replace", creationflags=probe.NO_WINDOW)
         handle = psutil.Process(proc.pid)
         try:  # keep the computer responsive while converting
             handle.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 10)
@@ -523,6 +537,7 @@ class Worker:
             handle.suspend()
         except psutil.Error:
             return
+        self._paused_now = True
         try:
             while not self.stop_event.is_set():
                 hold = self._local_hold()
@@ -536,6 +551,7 @@ class Worker:
                     self._set("paused", self.state.get("pause_reason") or "Paused by the NAS", progress=pct)
                 self.stop_event.wait(PAUSE_POLL)
         finally:
+            self._paused_now = False
             try:
                 handle.resume()
             except psutil.Error:
