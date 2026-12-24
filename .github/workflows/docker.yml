@@ -21,7 +21,9 @@ jobs:
           python-version: "3.12"
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg handbrake-cli
       - run: pip install -r requirements.txt pytest
-      - run: pytest -q
+      # A hung test prints every thread's traceback after 5 minutes, and the step gives up after 20.
+      - run: pytest -q -o faulthandler_timeout=300
+        timeout-minutes: 20
 
   docker:
     needs: test
@@ -42,13 +44,14 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Test inside the image
+        timeout-minutes: 20
         run: |
           docker run --rm --entrypoint sh -v "$PWD/tests:/app/tests" nativarr:ci -c '
             set -e
             "$NATIVARR_FFMPEG" -hide_banner -encoders | grep -E "hevc_(nvenc|vaapi|qsv)|libx265"
             echo "Quality check filters:"; "$NATIVARR_FFMPEG" -hide_banner -filters | grep -E " (libvmaf|ssim) " || true
             pip install -q pytest
-            python -m pytest -q /app/tests'
+            python -m pytest -q -o faulthandler_timeout=300 /app/tests'
 
       - uses: docker/login-action@v3
         if: github.event_name != 'pull_request'

@@ -471,7 +471,7 @@ HANDOFF_BEFORE = 75.0        # only hand over jobs that are less than this % don
 
 def _run_ffmpeg(cmd: list[str], job_id: int, duration: float, s: config.Settings,
                 fps: float = 0.0, can_hand_off: bool = False) -> tuple[int, str]:
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     last_check = 0.0
     stderr_tail: list[str] = []
 
