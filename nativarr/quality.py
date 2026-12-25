@@ -46,7 +46,7 @@ def samples(duration: float) -> list[tuple[float, float]]:
 DEINTERLACE = "bwdif=mode=send_frame:deint=all"  # for the original, when the encode was deinterlaced
 
 
-def _graph(kind: str, height: int, ten_bit: bool, skip: int = 0, ref_filter: str = "") -> str:
+def _graph(kind: str, height: int, ten_bit: bool, skip: int = 0, ref_filter: str = "", frame_log: str = "") -> str:
     """The comparison filter. skip: frames to drop from the start of the original's window, so both line up."""
     fmt = "yuv420p10le" if ten_bit else "yuv420p"
     # Compare at 1080p at most: faster on a NAS, and what the VMAF model is made for.
@@ -56,6 +56,8 @@ def _graph(kind: str, height: int, ten_bit: bool, skip: int = 0, ref_filter: str
     # shortest=1: the original's window is longer than the sample; stop when the sample ends instead of
     # comparing its last frame with the rest of the window.
     metric = "libvmaf=n_threads=4:n_subsample=2:shortest=1" if kind == "vmaf" else "ssim=shortest=1"
+    if frame_log:  # per-frame scores, for the details report (no ':' or '\\' in the path: see _frame_log_path)
+        metric += f":log_fmt=json:log_path={frame_log}" if kind == "vmaf" else f":stats_file={frame_log}"
     ref = f"{ref_filter}," if ref_filter else ""
     return f"[0:v]{prep}[d];[1:v]{trim}{ref}{prep}[r];[d][r]{metric}"
 
@@ -90,6 +92,55 @@ def _thumbs(ffmpeg: str, path: str, start: float, length: float) -> list[bytes]:
     return [out[i:i + size] for i in range(0, len(out) - size + 1, size)]
 
 
+def _frame_log_path(n: int) -> str:
+    """A temp file for per-frame scores, or '' where its path can't go into a filter graph safely."""
+    if os.name == "nt":
+        return ""
+    import tempfile
+    path = os.path.join(tempfile.gettempdir(), f"nativarr-q-{os.getpid()}-{n}.log")
+    return path if re.fullmatch(r"[\w./-]+", path) else ""
+
+
+def frame_scores(kind: str, path: str) -> list[tuple[int, float]]:
+    """(frame number, score) pairs from a per-frame log. Empty if there's none."""
+    out: list[tuple[int, float]] = []
+    try:
+        text = open(path, encoding="utf-8", errors="replace").read()
+    except OSError:
+        return out
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    if kind == "vmaf":
+        import json
+        try:
+            for f in json.loads(text).get("frames", []):
+                out.append((int(f["frameNum"]), float(f["metrics"]["vmaf"])))
+        except (ValueError, KeyError, TypeError):
+            return []
+    else:
+        for m in re.finditer(r"n:(\d+).*?All:([\d.]+)", text):
+            out.append((int(m.group(1)) - 1, float(m.group(2))))
+    return out
+
+
+def frame_summary(kind: str, frames: list[tuple[int, float]], floor: float) -> dict:
+    """How the scores spread over a sample: lowest frame, 10th percentile, share of frames under floor,
+    and whether the low frames bunch up (one scene) or run through the whole sample (misaligned)."""
+    if not frames:
+        return {}
+    vals = sorted(v for _, v in frames)
+    low_at, low = min(frames, key=lambda f: f[1])
+    under = [n for n, v in frames if v < floor]
+    half = len(frames) // 2
+    first = sum(1 for n, v in frames[:half] if v < floor)
+    return {"frames": len(frames), "min": low, "min_at": low_at, "p10": vals[len(vals) // 10],
+            "median": vals[len(vals) // 2], "under": len(under), "under_first_half": first,
+            "under_second_half": len(under) - first}
+
+
 def best_offset(dist: list[bytes], ref: list[bytes]) -> tuple[int, float]:
     """The frame in ref where dist's frames match best, and how far apart they still are (0 = identical)."""
     probe = dist[:MATCH_FRAMES]
@@ -105,6 +156,39 @@ def best_offset(dist: list[bytes], ref: list[bytes]) -> tuple[int, float]:
         if cost < best_cost:
             best, best_cost = k, cost
     return best, best_cost / (len(probe) * len(probe[0]))
+
+
+REFINE = 2                   # frames either side of the thumbnail match that are re-checked at full detail
+REFINE_SECONDS = 2.0
+
+
+def refine(ffmpeg: str, original: str, converted: str, start: float, length: float, ref_start: float,
+           ref_length: float, found: int, ref_filter: str = "", scores: dict | None = None) -> int:
+    """The tiny thumbnails can't tell neighbouring frames apart in slow camera moves, and being one frame
+    off makes any moving scene look badly damaged. So the frames around the match are compared at a
+    useful size, and the closest one wins."""
+    length = min(length, REFINE_SECONDS)
+    ref = f"{ref_filter}," if ref_filter else ""
+    best, best_score = found, -1.0
+    for k in range(max(0, found - REFINE), found + REFINE + 1):
+        graph = (f"[0:v]scale=480:-2:flags=area,format=yuv420p,setpts=PTS-STARTPTS[d];"
+                 f"[1:v]trim=start_frame={k},{ref}scale=480:-2:flags=area,format=yuv420p,setpts=PTS-STARTPTS[r];"
+                 f"[d][r]ssim=shortest=1")
+        cmd = [ffmpeg, "-hide_banner", "-nostdin", "-nostats",
+               "-ss", f"{start:.3f}", "-t", f"{length:.3f}", "-i", converted,
+               "-ss", f"{ref_start:.3f}", "-t", f"{ref_length:.3f}", "-i", original,
+               "-lavfi", graph, "-an", "-sn", "-f", "null", "-"]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=600,
+                               creationflags=NO_WINDOW)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        score = _parse("ssim", r.stderr)
+        if scores is not None and score is not None:
+            scores[k] = score
+        if score is not None and score > best_score:
+            best, best_score = k, score
+    return best
 
 
 def _measure(ffmpeg: str, kind: str, graph: str, original: str, converted: str, start: float, length: float,
@@ -151,7 +235,7 @@ def snapshot(ffmpeg: str, original: str, converted: str, start: float, ref_start
 
 
 def compare(ffmpeg: str, original: str, converted: str, info: dict, picture: str | None = None,
-            ref_filter: str = "") -> dict | None:
+            ref_filter: str = "", floor: float = 85) -> dict | None:
     """Score the converted file against the original. None if it couldn't be measured.
     Uses NATIVARR_QUALITY_FFMPEG (the Docker image's VMAF-capable build) when it's there."""
     extra = os.environ.get("NATIVARR_QUALITY_FFMPEG")
@@ -161,23 +245,36 @@ def compare(ffmpeg: str, original: str, converted: str, info: dict, picture: str
     v = (info.get("video") or [{}])[0]
     height, ten_bit = v.get("height") or 0, (v.get("bit_depth") or 8) > 8
     fps = float(v.get("fps") or 24)
-    scores, offsets, drifts, where = [], [], [], []
-    for start, length in samples(float(info.get("duration") or 0)):
+    scores, offsets, drifts, where, diag = [], [], [], [], []
+    frame_floor = floor if kind == "vmaf" else ssim_floor(floor)
+    for i, (start, length) in enumerate(samples(float(info.get("duration") or 0))):
+        d: dict = {"at": start}
         ref_start = max(0.0, start - WINDOW)
         ref_length = length + (start - ref_start) + WINDOW
         skip = round((start - ref_start) * fps)  # where the sample should be if timestamps were right
         dist_t, ref_t = _thumbs(ffmpeg, converted, start, length), _thumbs(ffmpeg, original, ref_start, ref_length)
         if dist_t and ref_t:
-            found, _ = best_offset(dist_t, ref_t)
-            skip = found
+            found, cost = best_offset(dist_t, ref_t)
+            near: dict = {}
+            d.update(expected=skip, thumb_match=found, thumb_cost=round(cost, 2), frames=(len(dist_t), len(ref_t)))
+            skip = refine(ffmpeg, original, converted, start, length, ref_start, ref_length, found, ref_filter, near)
+            d.update(nearby={k: round(v, 4) for k, v in sorted(near.items())}, chosen=skip)
             drifts.append(drift(dist_t, ref_t, skip))
+            d["drift"] = drifts[-1]
+        else:
+            d["thumbs"] = "couldn't be made"
         offsets.append(skip - round((start - ref_start) * fps))
         where.append((start, ref_start, skip, len(dist_t) or int(length * fps)))
-        score = _measure(ffmpeg, kind, _graph(kind, height, ten_bit, skip, ref_filter), original, converted,
+        flog = _frame_log_path(i)
+        score = _measure(ffmpeg, kind, _graph(kind, height, ten_bit, skip, ref_filter, flog), original, converted,
                          start, length, ref_start, ref_length)
         if score is None:
             return None
+        per = frame_scores(kind, flog) if flog else []
+        d.update(score=round(score, 4), spread=frame_summary(kind, per, frame_floor))
+        d["_low_at"] = d["spread"].get("min_at")
         scores.append(score)
+        diag.append(d)
     worst, avg = min(scores), sum(scores) / len(scores)
     fmt = (lambda x: f"{x:.1f}") if kind == "vmaf" else (lambda x: f"{x:.3f}")
     moved = [o for o in offsets if o]
@@ -192,12 +289,47 @@ def compare(ffmpeg: str, original: str, converted: str, info: dict, picture: str
     if picture:  # the worst sample, converted next to original, so a person can judge
         i = scores.index(worst)
         start, ref_start, skip, n = where[i]
-        picture_ok = snapshot(ffmpeg, original, converted, start, ref_start, skip, n // 2, fps, picture)
+        low_at = diag[i].get("_low_at")  # the sample's worst frame, so the picture shows what the score saw
+        frame = low_at if isinstance(low_at, int) and 0 <= low_at < n else n // 2
+        diag[i]["picture_frame"] = frame
+        picture_ok = snapshot(ffmpeg, original, converted, start, ref_start, skip, frame, fps, picture)
+    for d in diag:
+        d.pop("_low_at", None)
     return {"method": kind, "score": round(avg, 4), "worst": round(worst, 4),
             "label": f"{'VMAF' if kind == 'vmaf' else 'SSIM'} {fmt(avg)}", "samples": len(scores),
             "each": [round(x, 4) for x in scores], "offsets": offsets, "drifts": drifts,
-            "picture": picture if picture_ok else None,
+            "picture": picture if picture_ok else None, "diagnostics": diag,
+            "report": report(kind, info, diag, ref_filter, frame_floor),
             "detail": "samples " + ", ".join(fmt(x) for x in scores) + note}
+
+
+def report(kind: str, info: dict, diag: list[dict], ref_filter: str, floor: float) -> str:
+    """The quality check's working, as plain text a person can copy and send for review."""
+    v = (info.get("video") or [{}])[0]
+    fmt = (lambda x: f"{x:.1f}") if kind == "vmaf" else (lambda x: f"{x:.3f}")
+    lines = [f"Quality details ({kind.upper()}, frames under {fmt(floor)} count as low): original "
+             f"{v.get('codec', '?')} {v.get('width', '?')}x{v.get('height', '?')} {v.get('fps', '?')} fps"
+             + (", flagged interlaced" if v.get("interlaced") else ", flagged progressive")
+             + (", original deinterlaced for the comparison" if ref_filter else "")]
+    for n, d in enumerate(diag, 1):
+        mins, secs = divmod(int(d["at"]), 60)
+        line = f"Sample {n} at {mins // 60}:{mins % 60:02d}:{secs:02d}: score {fmt(d['score'])}"
+        if "thumb_match" in d:
+            near = ", ".join(f"{k - d['thumb_match']:+d}: {x:.4f}" for k, x in d["nearby"].items())
+            line += (f"; picture match frame {d['thumb_match']} (timestamps said {d['expected']}, difference "
+                     f"{d['thumb_cost']}), nearby frames SSIM [{near}], used {d['chosen']}, drift {d['drift']:+d}, "
+                     f"{d['frames'][0]} frames vs {d['frames'][1]} in the window")
+        else:
+            line += "; thumbnails couldn't be made, so timestamps were trusted"
+        sp = d.get("spread") or {}
+        if sp:
+            line += (f"; per frame: lowest {fmt(sp['min'])} at frame {sp['min_at']}, 10th percentile {fmt(sp['p10'])}, "
+                     f"median {fmt(sp['median'])}, {sp['under']} of {sp['frames']} low "
+                     f"({sp['under_first_half']} in the first half, {sp['under_second_half']} in the second)")
+        if "picture_frame" in d:
+            line += f"; picture shows frame {d['picture_frame']}"
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def passes(result: dict, vmaf_min: float) -> bool:

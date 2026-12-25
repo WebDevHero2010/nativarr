@@ -148,7 +148,7 @@ async function pollStatus() {
     if (current === "overview" && s.transcode_alerts !== loadAlerts.count) loadAlerts();
     if (current === "overview" && plexOn && Date.now() - (loadPlexActivity.at || 0) > 5000) loadPlexActivity();
     $("#profile-name").textContent = s.profile;
-    $("#version").textContent = "Nativarr " + s.version;
+    $("#version").textContent = "Nativarr " + s.version; window.NATIVARR_VERSION = "v" + s.version;
     const u = s.update || {}, badge = $("#ver-badge");
     badge.classList.toggle("update", !!u.available);
     badge.textContent = u.available ? `Update available: v${u.latest}` : `v${s.version}`;
@@ -698,21 +698,47 @@ function jobResult(j) {
 }
 let jobsLoading = false;
 const openJobs = new Set();
+const timelineKey = new Map();  // job id -> last events seen, so an unchanged timeline isn't redrawn
+function tlTime(at) {
+  return new Date(at * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" });
+}
 async function loadTimeline(id) {
+  const ev = await api(`/api/jobs/${id}/events`);
+  const key = ev.length + ":" + (ev.length ? ev[ev.length - 1].at + ev[ev.length - 1].text : "");
   const el = $(`#tl-${id}`);
   if (!el) return;
-  const ev = await api(`/api/jobs/${id}/events`);
-  el.innerHTML = ev.length ? ev.map((e) => `<div class="tl ${e.level}"><span class="when">${new Date(e.at * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" })}</span><span>${esc(e.text).replace(/\n/g, "<br>")}</span></div>`).join("")
+  if (timelineKey.get(id) === key && el.dataset.filled) return;  // nothing new: leave the picture alone
+  let html = ev.length ? ev.map((e) => `<div class="tl ${e.level}"><span class="when">${tlTime(e.at)}</span><span>${esc(e.text).replace(/\n/g, "<br>")}</span></div>`).join("")
     : `<span class="muted">No timeline for this job (it ran before Nativarr 0.7.6).</span>`;
   if (ev.some((e) => e.text.includes("worst sample's frame"))) {
-    el.insertAdjacentHTML("beforeend", `<figure class="qpic"><img src="/api/jobs/${id}/compare.jpg" alt="Converted frame next to the original" onerror="this.parentElement.remove()">
-      <figcaption>Worst sample: <b>converted</b> (left) and <b>original</b> (right). If they look the same, the check misjudged it; if not, the conversion really changed the picture there.</figcaption></figure>`);
+    html += `<figure class="qpic"><img src="/api/jobs/${id}/compare.jpg?v=${ev.length}" alt="Converted frame next to the original" onerror="this.parentElement.remove()">
+      <figcaption>Worst sample: <b>converted</b> (left) and <b>original</b> (right). If they look the same, the check misjudged it; if not, the conversion really changed the picture there.</figcaption></figure>`;
   }
+  if (ev.length) html += `<div class="tl-actions"><button class="small copy-tl" data-id="${id}">Copy details</button><span class="muted">Copies this timeline as text, to paste into a bug report or a chat</span></div>`;
+  timelineKey.set(id, key);
+  el.innerHTML = html; el.dataset.filled = "1";
+  el.querySelector(".copy-tl")?.addEventListener("click", (e) => run(async () => {
+    e.stopPropagation();
+    const row = $(`#job-table .jobrow[data-jid="${id}"]`);
+    const head = row ? row.querySelector(".name").innerText.replace(/^[▾▸]\s*/, "") + " | " + row.children[3].innerText : `Job ${id}`;
+    const text = [`Nativarr ${window.NATIVARR_VERSION || ""} | job ${id} | ${head.replace(/\n+/g, " | ")}`]
+      .concat(ev.map((x) => `${tlTime(x.at)}  ${x.level !== "info" ? "[" + x.level + "] " : ""}${x.text}`)).join("\n");
+    await copyText(text); toast("Copied the timeline");
+  }));
+}
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return; } catch (_) { /* not a secure page (plain http): fall back */ }
+  const ta = document.createElement("textarea");
+  ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0"; document.body.appendChild(ta);
+  ta.select(); document.execCommand("copy"); ta.remove();
 }
 async function loadJobs(quiet) {
   if (jobsLoading) return; jobsLoading = true;
   try {
     const jobs = await api("/api/jobs");
+    // Keep open timelines as they are (picture included) while the rows around them are redrawn: no flicker.
+    const kept = new Map();
+    openJobs.forEach((id) => { const el = $(`#tl-${id}`); if (el?.dataset.filled) kept.set(id, el); });
     $("#job-table tbody").innerHTML = jobs.map((j) => `<tr class="jobrow" data-jid="${j.id}" title="Click for this job's timeline">
       <td class="name"><div class="f">${openJobs.has(j.id) ? "▾" : "▸"} ${esc(j.path.split("/").pop())}</div><div class="d">${{ repair: "Repair (no re-encode)", fix: "Re-encode for direct play" }[j.kind] || "Convert to HEVC"}${j.worker_name && j.status !== "queued" ? ` · on ${esc(j.worker_name)}` : ""}${j.origin === "auto" ? " · automatic (new file)" : ""}</div></td>
       <td>${(j.status === "running" && (j.message || "").startsWith("Paused")) ? `<span class="pill warning">paused</span>` : `<span class="pill ${j.status}">${j.status}</span>`}</td>
@@ -721,6 +747,7 @@ async function loadJobs(quiet) {
       <td>${j.status === "queued" || j.status === "running" ? `<button class="small cancel" data-id="${j.id}">Cancel</button>` : ""}</td></tr>
       ${openJobs.has(j.id) ? `<tr class="timeline-row"><td colspan="5"><div class="timeline" id="tl-${j.id}"><span class="muted">Loading…</span></div></td></tr>` : ""}`).join("")
       || `<tr><td colspan="5" class="muted">The queue is empty. Pick files in Library, or queue every candidate above.</td></tr>`;
+    kept.forEach((el, id) => { const fresh = $(`#tl-${id}`); if (fresh) fresh.replaceWith(el); });
     $$("#job-table .cancel").forEach((b) => b.addEventListener("click", (e) => run(async () => { e.stopPropagation(); await api(`/api/jobs/${b.dataset.id}/cancel`, { method: "POST" }); loadJobs(); })));
     $$("#job-table .jobrow").forEach((r) => r.addEventListener("click", (e) => {
       if (e.target.closest("button")) return;
