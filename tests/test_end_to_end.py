@@ -266,6 +266,25 @@ def test_quality_check_realigns_samples(tmp_path):
     good = 90 if q["method"] == "vmaf" else 0.98
     assert q["worst"] > good and q["offsets"] == [37, 37, 37], q
     assert q["drifts"] == [0, 0, 0] and q["picture"] == str(pic) and pic.stat().st_size > 1000
+    # The details report: one line per sample, with the nearby-frame check and per-frame spread.
+    lines = q["report"].splitlines()
+    assert lines[0].startswith("Quality details") and len(lines) == 4, q["report"]
+    assert all("nearby frames SSIM [-2:" in x and "per frame: lowest" in x and "0 of " in x for x in lines[1:]), q["report"]
+    assert all(d["chosen"] == d["expected"] + 37 and d["spread"]["frames"] > 20 for d in q["diagnostics"]), q["diagnostics"]
+
+
+def test_refine_fixes_a_match_that_is_one_frame_off(tmp_path):
+    """Moby Dick: the thumbnails matched one frame late in a moving sea scene and VMAF fell to 34."""
+    import subprocess
+    from nativarr import converter, quality
+    ref, enc = tmp_path / "ref.mkv", tmp_path / "enc.mkv"
+    ff = converter.FFMPEG
+    subprocess.run([ff, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=12",
+                    "-c:v", "libx264", "-crf", "16", str(ref)], check=True)
+    subprocess.run([ff, "-v", "error", "-i", str(ref), "-c:v", "libx264", "-crf", "20", str(enc)], check=True)
+    # Sample at 6 s, original window from 1 s: the right answer is 120 frames in. Start from a wrong guess.
+    for wrong in (119, 121, 122):
+        assert quality.refine(ff, str(ref), str(enc), 6.0, 4.0, 1.0, 10.0, wrong) == 120
 
 
 @pytest.mark.skipif(not os.environ.get("NATIVARR_QUALITY_FFMPEG"), reason="only in the Docker image")
@@ -279,3 +298,4 @@ def test_image_quality_check_uses_vmaf(tmp_path):
                     "-x265-params", "log-level=error", str(enc)], check=True)
     q = quality.compare(converter.FFMPEG, str(ref), str(enc), probe.probe(str(ref)))
     assert q["method"] == "vmaf" and q["label"].startswith("VMAF") and q["worst"] > 85, q
+    assert all(d["spread"].get("frames", 0) > 5 for d in q["diagnostics"]), q["diagnostics"]  # per-frame VMAF log
