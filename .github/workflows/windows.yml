@@ -95,6 +95,7 @@ jobs:
           Get-Content "Nativarr-Worker-Setup.exe.sha256"
 
       - name: Test the installer (install, check, uninstall)
+        timeout-minutes: 15
         run: |
           $p = Start-Process -FilePath ".\Nativarr-Worker-Setup.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/TASKS=startup", "/LOG=$PWD\install.log" -Wait -PassThru
           if ($p.ExitCode -ne 0) { Get-Content install.log -Tail 30; throw "Install failed: $($p.ExitCode)" }
@@ -109,7 +110,9 @@ jobs:
           if ($p.ExitCode -ne 0) { Get-Content installed-selftest.json; throw "Installed app self-test failed" }
           # Automatic update: the worker runs the Setup silently with /AUTOUPDATE=1, and it must start again after.
           Get-Process "Nativarr Worker" -ErrorAction SilentlyContinue | Stop-Process -Force
-          $p = Start-Process -FilePath ".\Nativarr-Worker-Setup.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/AUTOUPDATE=1", "/LOG=$PWD\update.log" -Wait -PassThru
+          # -Wait would also wait for the worker Setup starts at the end, forever: wait for Setup itself only.
+          $p = Start-Process -FilePath ".\Nativarr-Worker-Setup.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/AUTOUPDATE=1", "/LOG=$PWD\update.log" -PassThru
+          if (-not $p.WaitForExit(300000)) { throw "Auto-update Setup didn't finish in 5 minutes" }
           if ($p.ExitCode -ne 0) { Get-Content update.log -Tail 30; throw "Auto-update install failed: $($p.ExitCode)" }
           $started = $false
           for ($i = 0; $i -lt 30 -and -not $started; $i++) { Start-Sleep 1; $started = [bool](Get-Process "Nativarr Worker" -ErrorAction SilentlyContinue) }
@@ -127,7 +130,8 @@ jobs:
           if ($run) { throw "Uninstall left the startup entry" }
           if (-not (Test-Path "$data\worker.json")) { throw "A normal uninstall deleted the settings" }
           # ...and go with the "delete my settings" choice (/DELETEDATA=1 when silent).
-          $p = Start-Process -FilePath ".\Nativarr-Worker-Setup.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
+          $p = Start-Process -FilePath ".\Nativarr-Worker-Setup.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -PassThru
+          if (-not $p.WaitForExit(300000)) { throw "Reinstall didn't finish in 5 minutes" }
           Get-Process "Nativarr Worker" -ErrorAction SilentlyContinue | Stop-Process -Force
           Start-Process -FilePath "$app\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/DELETEDATA=1" -Wait | Out-Null
           for ($i = 0; $i -lt 60 -and (Test-Path $data); $i++) { Start-Sleep 1 }
