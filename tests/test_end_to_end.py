@@ -305,7 +305,10 @@ def test_failed_whole_file_check_keeps_the_encode_for_review(env, monkeypatch):
     monkeypatch.setattr(converter, "clip_test_here", lambda *a: None)
     monkeypatch.setattr(quality, "compare", lambda *a, **k: {
         "method": "vmaf", "score": 60.0, "worst": 40.0, "label": "VMAF 60.0", "samples": 3, "each": [40.0],
-        "offsets": [0], "drifts": [0], "picture": None, "detail": "samples 40.0", "report": ""})
+        "offsets": [0], "drifts": [0], "picture": None, "detail": "samples 40.0", "report": "", "fps": 24,
+        "pictures": {}, "diagnostics": [{"at": 1.0, "score": 40.0, "nearby": {0: 0.99, 1: 0.8},
+                                         "spread": {"under": 30, "frames": 36, "min_at": 12,
+                                                    "under_first_half": 30, "under_second_half": 0}}]})
     scanner.run_scan()
     c = TestClient(main.app)
     converter.state["encoders_available"] = ["libx265"]
@@ -322,6 +325,10 @@ def test_failed_whole_file_check_keeps_the_encode_for_review(env, monkeypatch):
     assert db.one("SELECT COUNT(*) AS n FROM files WHERE path LIKE '%nativarr-review%'")["n"] == 0  # hidden from scans
     scanner.run_scan()
     assert db.one("SELECT COUNT(*) AS n FROM files WHERE path LIKE '%nativarr-review%'")["n"] == 0
+    # Both are on the Review page; the frames lined up, so it's not called a false alarm.
+    items = TestClient(main.app).get("/api/review").json()
+    assert len(items) == 2 and all(i["kind"] == "kept" and not i["verdict"]["false_alarm"] for i in items), items
+    assert "may have changed" in items[0]["verdict"]["headline"] and items[0]["samples"][0]["grade"]["label"] == "Poor"
     # Use it anyway: swapped in (in the background), with the other checks but no picture comparison.
     f, j = jobs["K"]
     assert c.post(f"/api/jobs/{j['id']}/use-kept").json() == {"ok": True}
@@ -339,6 +346,7 @@ def test_failed_whole_file_check_keeps_the_encode_for_review(env, monkeypatch):
     assert c.post(f"/api/jobs/{j['id']}/discard-kept").json() == {"ok": True}
     assert not os.path.exists(j["review_path"]) and probe.probe(f["path"])["video"][0]["codec"] == "h264"
     assert c.post(f"/api/jobs/{j['id']}/use-kept").status_code == 409
+    assert c.get("/api/review").json() == []
 
 
 def test_quality_check_reports_score(env):
@@ -373,7 +381,7 @@ def test_bulk_undo_and_counts(env):
     assert c.get("/api/renames/counts").json() == {"undone": 2}
 
 
-def test_quality_check_realigns_samples(tmp_path):
+def test_quality_check_realigns_samples(tmp_path, monkeypatch):
     """A perfect encode whose timestamps land one frame off must not be judged damaged."""
     import subprocess
     from nativarr import converter, probe, quality
@@ -393,6 +401,11 @@ def test_quality_check_realigns_samples(tmp_path):
     lines = q["report"].splitlines()
     assert lines[0].startswith("Quality details") and len(lines) == 4, q["report"]
     assert all("nearby frames SSIM [-2:" in x and "per frame: lowest" in x and "0 of " in x for x in lines[1:]), q["report"]
+    # Failing (an impossible bar): a picture of every sample, for the Review page.
+    monkeypatch.setattr(quality, "ssim_floor", lambda floor: 1.01)
+    q2 = quality.compare(ff, str(ref), str(shifted), probe.probe(str(ref)), None, floor=101,
+                         sample_pictures=str(tmp_path / "s{n}.jpg"))
+    assert sorted(q2["pictures"]) == [0, 1, 2] and all(os.path.getsize(p) > 1000 for p in q2["pictures"].values())
     assert all(d["chosen"] == d["expected"] + 37 and d["spread"]["frames"] > 20 for d in q["diagnostics"]), q["diagnostics"]
 
 
@@ -422,3 +435,77 @@ def test_image_quality_check_uses_vmaf(tmp_path):
     q = quality.compare(converter.FFMPEG, str(ref), str(enc), probe.probe(str(ref)))
     assert q["method"] == "vmaf" and q["label"].startswith("VMAF") and q["worst"] > 85, q
     assert all(d["spread"].get("frames", 0) > 5 for d in q["diagnostics"]), q["diagnostics"]  # per-frame VMAF log
+
+
+MOBY = """Quality details (VMAF, frames under 85.0 count as low): original vc1 1920x1080 23.976 fps, flagged progressive, original deinterlaced for the comparison
+Sample 1 at 0:37:19: score 97.5; picture match frame 120 (timestamps said 120, difference 8.53), nearby frames SSIM [-2: 0.7774, -1: 0.8746, +0: 0.9914, +1: 0.8731, +2: 0.7733], used 120, drift +0, 144 frames vs 384 in the window; per frame: lowest 89.7 at frame 0, 10th percentile 95.2, median 97.5, 0 of 72 low (0 in the first half, 0 in the second)
+Sample 2 at 1:33:19: score 93.2; picture match frame 120 (timestamps said 120, difference 7.51), nearby frames SSIM [-2: 0.7551, -1: 0.8439, +0: 0.9913, +1: 0.8479, +2: 0.7871], used 120, drift +0, 144 frames vs 384 in the window; per frame: lowest 80.5 at frame 28, 10th percentile 85.0, median 94.0, 8 of 72 low (3 in the first half, 5 in the second)
+Sample 3 at 2:29:18: score 41.5; picture match frame 121 (timestamps said 120, difference 8.94), nearby frames SSIM [-2: 0.5676, -1: 0.6708, +0: 0.7657, +1: 0.8054, +2: 0.5903], used 122, drift -1, 144 frames vs 384 in the window; per frame: lowest 0.0 at frame 68, 10th percentile 1.3, median 15.5, 56 of 72 low (29 in the first half, 27 in the second); picture shows frame 68"""
+
+
+def test_review_page_reads_older_results_and_spots_the_false_alarm(env):
+    """Moby Dick's real 0.8.5 report: graded, and recognised as frames that didn't line up."""
+    from fastapi.testclient import TestClient
+    from nativarr import config, converter, db, main, review, scanner
+    movies, s = setup_library(env, {"MOBY DICK (2011)/MOBY DICK (2011) - S01E01-02.mkv": {"seconds": 2}})
+    scanner.run_scan()
+    f = db.one("SELECT * FROM files")
+    kept = os.path.join(os.path.dirname(f["path"]), ".nativarr-review-job1.mkv")
+    with open(kept, "wb") as fh:
+        fh.write(bytes(range(256)) * 400)
+    jid = db.execute("INSERT INTO jobs (file_id, path, status, old_size, new_size, created_at, finished_at, kind, "
+                     "message, review_path) VALUES (?,?, 'skipped', 45500000000, 17700000000, ?, ?, 'convert', ?, ?)",
+                     (f["id"], f["path"], db.now(), db.now(),
+                      "Picture quality dropped too much (VMAF 42 in the worst sample; samples 97.5, 93.2, 41.5), "
+                      "so the original was kept", kept))
+    converter.event(jid, MOBY, "detail")
+    c = TestClient(main.app)
+    assert c.get("/api/status").json()["review"] == 1
+    [it] = c.get("/api/review").json()
+    assert it["kind"] == "kept" and it["verdict"]["false_alarm"], it["verdict"]
+    assert "couldn't line up the frames" in it["verdict"]["headline"] and "0.81" in it["verdict"]["text"]
+    assert [s["grade"]["label"] for s in it["samples"]] == ["Excellent", "Excellent", "Poor"]
+    assert it["samples"][2]["picture_url"] == f"/api/jobs/{jid}/compare.jpg"          # the old single picture
+    assert abs(it["watch_at"] - (2 * 3600 + 29 * 60 + 18 + 68 / 23.976 - 10)) < 0.5
+    # Watch in VLC: a playlist with the kept file then the original, from the flagged moment.
+    r = c.get(f"/api/review/{jid}/vlc.xspf")
+    assert r.status_code == 200 and "attachment" in r.headers["content-disposition"] and ".xspf" in r.headers["content-disposition"]
+    assert f"/api/review/{jid}/kept.mkv</location>" in r.text and f"/api/review/{jid}/original</location>" in r.text
+    assert "start-time=8950" in r.text and r.text.index("kept.mkv") < r.text.index("/original<")
+    # Streaming with ranges, so VLC can start in the middle.
+    whole = open(kept, "rb").read()
+    r = c.get(f"/api/review/{jid}/kept.mkv", headers={"Range": "bytes=1000-1999"})
+    assert r.status_code == 206 and r.content == whole[1000:2000]
+    assert r.headers["content-range"] == f"bytes 1000-1999/{len(whole)}"
+    r = c.get(f"/api/review/{jid}/kept.mkv", headers={"Range": "bytes=-100"})
+    assert r.status_code == 206 and r.content == whole[-100:]
+    assert c.get(f"/api/review/{jid}/kept.mkv").content == whole
+    assert c.get(f"/api/review/{jid}/kept.mkv", headers={"Range": f"bytes={len(whole) + 5}-"}).status_code == 416
+    assert c.get(f"/api/review/{jid}/original", headers={"Range": "bytes=0-99"}).status_code == 206
+    # Discard: off the page, the original stays.
+    assert c.post(f"/api/jobs/{jid}/discard-kept").json() == {"ok": True}
+    assert c.get("/api/review").json() == [] and c.get("/api/status").json()["review"] == 0
+    assert not os.path.exists(kept) and os.path.exists(f["path"])
+
+
+def test_review_page_for_clip_failures(env):
+    """A clip test that couldn't pass: graded clips with pictures; Keep the original takes it off the page."""
+    from fastapi.testclient import TestClient
+    from nativarr import config, converter, db, main, scanner
+    movies, s = setup_library(env, {"C (2020)/C (2020).mkv": {"seconds": 3, "size": "640x360"}})
+    config.save(s.model_copy(update={"quality_check": "keep", "quality_min": 99, "quality": 51}))
+    scanner.run_scan()
+    converter.enqueue([db.one("SELECT id FROM files")["id"]])
+    converter.state["encoders_available"] = ["libx265"]
+    converter.process(db.one("SELECT * FROM jobs"), config.load())
+    c = TestClient(main.app)
+    [it] = c.get("/api/review").json()
+    assert it["kind"] == "clips" and not it["verdict"]["false_alarm"], it
+    assert "test clips didn't pass" in it["verdict"]["headline"] and "reliable" in it["verdict"]["text"]
+    [clip] = it["samples"]
+    assert clip["tries"] and [t[0] for t in clip["tries"]] == [51, 49, 47, 45]
+    assert clip["picture_url"] and c.get(clip["picture_url"]).headers["content-type"] == "image/jpeg"
+    r = c.get(f"/api/review/{it['job_id']}/vlc.xspf")
+    assert "kept.mkv" not in r.text and "/original</location>" in r.text   # only the original to watch
+    assert c.post(f"/api/review/{it['job_id']}/dismiss").json() == {"ok": True}
+    assert c.get("/api/review").json() == []

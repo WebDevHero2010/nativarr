@@ -5,6 +5,7 @@ import base64
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
 import threading
@@ -13,11 +14,11 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Body, FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import (__version__, analyze, config, converter, db, headers, playback, plex, posters, probe, profiles,
-               logbuf, remote, renamer, scanner, testclip, updates)
+               logbuf, remote, renamer, review, scanner, testclip, updates)
 
 logging.basicConfig(level=os.environ.get("NATIVARR_LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -90,6 +91,7 @@ def status():
             "deep": headers.bulk, "playback": playback.state, "update": updates.state,
             "libraries": len(s.libraries), "plex": plex.configured(s),
             "workers_online": len(remote.online()),
+            "review": review.count(),
             "transcode_alerts": playback.open_alerts(), "new_files": scanner.newfiles,
             "profile": profiles.get(s.device_profile).get("name")}
 
@@ -696,6 +698,85 @@ def cancel_job(jid: int):
     return {"ok": True}
 
 
+@app.get("/api/review")
+def review_items():
+    return review.items()
+
+
+@app.post("/api/review/{jid}/dismiss")
+def review_dismiss(jid: int):
+    """Keep the original as it is and take the item off the Review page."""
+    review.mark_reviewed(jid)
+    converter.event(jid, "Kept the original, as you chose on the Review page")
+    return {"ok": True}
+
+
+@app.get("/api/review/{jid}/picture/{n}")
+def review_picture(jid: int, n: int):
+    path = review.picture_path(jid, n)
+    if not os.path.exists(path):
+        raise HTTPException(404, "No picture")
+    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "max-age=3600"})
+
+
+@app.get("/api/review/{jid}/vlc.xspf")
+def review_playlist(jid: int, request: Request):
+    """A playlist that opens in VLC: the kept file, then the original, from the flagged moment."""
+    try:
+        xml, name = review.playlist(jid, str(request.base_url))
+    except ValueError as e:
+        raise HTTPException(404, str(e)) from e
+    return Response(xml, media_type="application/xspf+xml",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@app.get("/api/review/{jid}/kept.mkv")
+def review_kept(jid: int, request: Request):
+    j = db.one("SELECT review_path FROM jobs WHERE id=?", (jid,))
+    if not j or not j["review_path"] or not os.path.exists(j["review_path"]):
+        raise HTTPException(404, "The kept file isn't there anymore")
+    return _stream(j["review_path"], request)
+
+
+@app.get("/api/review/{jid}/original")
+def review_original(jid: int, request: Request):
+    j = db.one("SELECT f.path FROM jobs j JOIN files f ON f.id = j.file_id WHERE j.id=?", (jid,))
+    if not j or not os.path.exists(j["path"]):
+        raise HTTPException(404, "The original isn't there anymore")
+    return _stream(j["path"], request)
+
+
+def _stream(path: str, request: Request):
+    """Serve a video with HTTP range requests, so VLC can start in the middle and skip around."""
+    size = os.path.getsize(path)
+    kind = "video/x-matroska" if path.lower().endswith(".mkv") else "video/mp4"
+    m = re.match(r"bytes=(\d*)-(\d*)$", request.headers.get("range", "").strip())
+    start, end = 0, size - 1
+    if m and (m.group(1) or m.group(2)):
+        if m.group(1):
+            start = int(m.group(1))
+            end = min(int(m.group(2)), size - 1) if m.group(2) else size - 1
+        else:  # the last N bytes
+            start = max(0, size - int(m.group(2)))
+        if start > end or start >= size:
+            return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
+
+    def chunks(first: int = start, last: int = end):
+        with open(path, "rb") as fh:
+            fh.seek(first)
+            left = last - first + 1
+            while left > 0:
+                block = fh.read(min(1 << 20, left))
+                if not block:
+                    break
+                left -= len(block)
+                yield block
+    headers = {"Accept-Ranges": "bytes", "Content-Length": str(end - start + 1)}
+    if m:
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    return StreamingResponse(chunks(), status_code=206 if m else 200, media_type=kind, headers=headers)
+
+
 @app.post("/api/jobs/{jid}/convert-anyway")
 def convert_anyway(jid: int):
     """Convert regardless of the picture check (after the clips didn't pass, or the check misjudged a file)."""
@@ -793,7 +874,7 @@ def worker_clips(request: Request, data: dict = Body(...)):
 @app.post("/api/worker/clip-failed")
 def worker_clip_failed(request: Request, data: dict = Body(...)):
     return _worker_call(request, remote.clip_failed, str(data.get("worker_id", "")), int(data.get("job_id", 0)),
-                        str(data.get("summary") or ""))
+                        str(data.get("summary") or ""), data.get("pictures") or {}, data.get("data"))
 
 
 @app.post("/api/worker/too-big")

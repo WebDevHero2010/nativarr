@@ -413,13 +413,30 @@ def too_big(wid: str, job_id: int, new_size: int) -> dict[str, Any]:
     return result
 
 
-def clip_failed(wid: str, job_id: int, summary: str) -> dict[str, Any]:
+def clip_failed(wid: str, job_id: int, summary: str, pictures: dict[str, str] | None = None,
+                data: dict[str, Any] | None = None) -> dict[str, Any]:
     """The worker's clip test didn't pass even at the best quality it tried, so the full encode was never run."""
     w = _worker(wid)
     job = _own_job(wid, job_id)
     if not job:
         raise WorkerError("The NAS took this job back")
     _remove_clips(job_id, job["path"])
+    from . import review
+    saved: dict[int, str] = {}
+    for n, b64 in (pictures or {}).items():  # the clips' worst frames, for the Review page
+        try:
+            import base64
+            path = review.picture_path(job_id, int(n))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            raw = base64.b64decode(b64)
+            if raw[:2] == b"\xff\xd8" and len(raw) < 5_000_000:  # a JPEG, of sensible size
+                with open(path, "wb") as fh:
+                    fh.write(raw)
+                saved[int(n)] = path
+        except (ValueError, OSError):
+            pass
+    if data:
+        review.save(job_id, review.clip_data(data, config.load().quality_min, saved))
     message = converter.clip_failed_message(summary)
     db.execute("UPDATE files SET no_convert=1, savings=0 WHERE id=?", (job["file_id"],))
     from . import scanner

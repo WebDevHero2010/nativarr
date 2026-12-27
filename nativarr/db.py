@@ -158,6 +158,9 @@ def init() -> None:
             c.execute("ALTER TABLE jobs ADD COLUMN force INTEGER DEFAULT 0")
             c.execute("ALTER TABLE jobs ADD COLUMN clip_checked INTEGER DEFAULT 0")
             c.execute("ALTER TABLE jobs ADD COLUMN review_path TEXT")
+        if "reviewed" not in jcols:  # 0.8.7: the Review page
+            c.execute("ALTER TABLE jobs ADD COLUMN reviewed INTEGER DEFAULT 0")
+            c.execute("ALTER TABLE jobs ADD COLUMN review_data TEXT")
         c.execute("CREATE INDEX IF NOT EXISTS files_action ON files(action)")
         version = c.execute("PRAGMA user_version").fetchone()[0]
         if version < 1:

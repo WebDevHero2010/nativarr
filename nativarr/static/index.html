@@ -16,6 +16,7 @@
     <button data-tab="library">Library</button>
     <button data-tab="rename">Rename</button>
     <button data-tab="convert">Convert</button>
+    <button data-tab="review">Review<span id="review-badge" class="badge warn hidden" title="Conversions that need your decision"></span></button>
     <button data-tab="playback">Playback</button>
     <button data-tab="settings">Settings</button>
   </nav>
@@ -57,6 +58,11 @@
     <div id="plex-activity" class="card hidden">
       <div class="card-head"><h3>Plex server activity</h3><span class="muted" id="pact-note"></span></div>
       <div id="pact-list"></div>
+    </div>
+    <div id="review-card" class="card review-card hidden">
+      <div class="card-head"><h3 id="review-card-title">Conversions need your review</h3>
+        <button class="small primary" data-goto="review">Open Review</button></div>
+      <p class="muted" id="review-card-text"></p>
     </div>
     <div id="alerts-card" class="card alerts-card hidden">
       <div class="card-head"><h3>Recently transcoded</h3><span class="muted" id="alerts-note"></span></div>
@@ -210,6 +216,18 @@
   </section>
 
   <!-- Playback -->
+  <section id="review" class="tab">
+    <div class="card">
+      <h3>Review</h3>
+      <p class="muted">Conversions that Nativarr didn't finish on its own, because the picture check wasn't sure. Each one shows
+        the grades, the frames it compared, and why. <b>Watch in VLC</b> plays the new file from the flagged moment, then the
+        original from the same spot (VLC must be installed; open the downloaded playlist file with it).</p>
+    </div>
+    <div id="review-list"></div>
+    <div id="review-empty" class="card empty hidden"><p>Nothing needs your review. 🎉</p>
+      <p class="muted">When a conversion's picture check isn't sure, it lands here instead of being thrown away.</p></div>
+  </section>
+
   <section id="playback" class="tab">
     <div class="card hint">
       <p>Every 30 seconds Nativarr checks what Plex is playing and records how each file was streamed. A video transcode on a file Nativarr rated "Direct play" means the file or the player needs attention.</p>

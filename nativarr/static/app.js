@@ -34,7 +34,7 @@ function show(tab) {
   current = tab;
   $$("#tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
   $$(".tab").forEach((s) => s.classList.toggle("active", s.id === tab));
-  ({ overview: loadOverview, library: loadFiles, rename: loadRenames, convert: () => { loadJobs(); loadWorkers(); }, playback: loadPlayback, settings: loadSettings })[tab]?.();
+  ({ overview: loadOverview, library: loadFiles, rename: loadRenames, convert: () => { loadJobs(); loadWorkers(); }, review: loadReview, playback: loadPlayback, settings: loadSettings })[tab]?.();
   history.replaceState(null, "", "#" + tab);
 }
 $$("#tabs button").forEach((b) => b.addEventListener("click", () => show(b.dataset.tab)));
@@ -143,6 +143,12 @@ async function pollStatus() {
     $("#activity").innerHTML = (scanLabel ? `<span class="live"><span class="dot"></span>${esc(scanLabel)}</span>` : "")
       + (parts.length ? `<span class="muted">${scanLabel ? " · " : ""}${esc(parts.join(" · "))}</span>` : "");
     plexOn = !!s.plex;
+    const rb = $("#review-badge");
+    rb.textContent = s.review || ""; rb.classList.toggle("hidden", !s.review);
+    $("#review-card").classList.toggle("hidden", !s.review);
+    $("#review-card-title").textContent = s.review === 1 ? "1 conversion needs your review" : `${s.review} conversions need your review`;
+    $("#review-card-text").textContent = "The picture check wasn't sure, so the original was kept for now. See the grades and screenshots, watch it in VLC, and decide.";
+    if (current === "review" && s.review !== loadReview.count) loadReview();
     const alertBadge = $("#alert-badge");
     alertBadge.textContent = s.transcode_alerts || ""; alertBadge.classList.toggle("hidden", !s.transcode_alerts);
     if (current === "overview" && s.transcode_alerts !== loadAlerts.count) loadAlerts();
@@ -286,6 +292,50 @@ async function loadAlerts() {
     loadAlerts();
   })));
 }
+// ------------------------------------------------------------------ review
+async function loadReview() {
+  const items = await api("/api/review");
+  loadReview.count = items.length;
+  $("#review-empty").classList.toggle("hidden", items.length > 0);
+  $("#review-list").innerHTML = items.map((it) => {
+    const v = it.verdict || {};
+    const sizes = it.kind === "kept" && it.new_size
+      ? `${gb(it.old_size)} → ${gb(it.new_size)} (would save ${gb(it.old_size - it.new_size)})`
+      : `${gb(it.old_size || 0)} · the full encode wasn't run`;
+    const samples = it.samples.map((s) => `
+      <div class="rv-sample">
+        <div class="rv-head"><span class="grade ${s.grade.cls}">${esc(s.grade.label)}</span>
+          <b>${esc(it.method)} ${esc(s.score_text)}</b><span class="muted">${it.kind === "kept" ? "Sample" : "Clip"} ${s.n} at ${esc(s.at_text)}</span></div>
+        <div class="muted small-text">${esc(s.grade.meaning)}${s.match != null ? ` · best frame match ${s.match.toFixed(2)}` : ""}${s.low != null ? ` · ${s.low} of ${s.frames} frames low` : ""}${s.tries ? (s.grade.cls === "ok" || s.score >= it.minimum ? ` · passed at quality ${s.tries[s.tries.length - 1][0]}` : ` · tried quality ${s.tries.map((t) => t[0]).join(", ")}`) : ""}</div>
+        ${s.picture_url ? `<img loading="lazy" src="${s.picture_url}" alt="New file next to the original"><div class="muted small-text">New (left) · original (right)</div>` : ""}
+      </div>`).join("");
+    const btns = it.kind === "kept"
+      ? `<a class="button small" href="/api/review/${it.job_id}/vlc.xspf" title="Downloads a playlist: open it with VLC">▶ Watch in VLC</a>
+         <button class="small primary rv-use" data-id="${it.job_id}">Use it anyway</button>
+         <button class="small rv-discard" data-id="${it.job_id}">Discard, keep the original</button>`
+      : `<a class="button small" href="/api/review/${it.job_id}/vlc.xspf" title="Downloads a playlist: open it with VLC">▶ Watch the original in VLC</a>
+         <button class="small rv-anyway" data-id="${it.job_id}">Convert anyway</button>
+         <button class="small primary rv-dismiss" data-id="${it.job_id}">Keep the original</button>`;
+    return `<div class="card rv ${v.false_alarm ? "false-alarm" : ""}">
+      <div class="rv-top"><a href="#" class="poster" data-ropen="${it.file_id}">${posterImg(it.file_id)}</a>
+        <div><h3>${esc(it.name)}</h3><div class="muted">${esc(sizes)}${it.worker ? " · on " + esc(it.worker) : ""}${it.finished_at ? " · " + ago(it.finished_at) : ""}</div></div></div>
+      <div class="rv-why ${v.false_alarm ? "fa" : ""}"><b>${esc(v.headline || "")}</b>${v.text ? `<div>${esc(v.text)}</div>` : ""}
+        <div class="muted small-text">Grades: Excellent 93+ (looks identical) · Good 85+ · Fair 70+ · Poor below 70. Your minimum is ${esc(String(it.minimum))}.</div></div>
+      <div class="rv-samples">${samples}</div>
+      <div class="rv-acts">${btns}</div></div>`;
+  }).join("");
+  $$("#review-list [data-ropen]").forEach((b) => b.addEventListener("click", (e) => { e.preventDefault(); showDetail(b.dataset.ropen); }));
+  const act = (sel, confirmText, url, done) => $$(`#review-list ${sel}`).forEach((b) => b.addEventListener("click", () => run(async () => {
+    if (confirmText && !confirm(confirmText)) return;
+    b.disabled = true;
+    await api(url(b.dataset.id), { method: "POST" }); toast(done); loadReview(); pollStatus();
+  })));
+  act(".rv-use", "Replace the original with the new file? (A copy of the original goes to the backup folder, if one is set in Settings.)", (id) => `/api/jobs/${id}/use-kept`, "Using the new file: follow it on the Convert page");
+  act(".rv-discard", "Delete the new file and keep the original?", (id) => `/api/jobs/${id}/discard-kept`, "Kept the original");
+  act(".rv-anyway", "Convert this file without the picture check?", (id) => `/api/jobs/${id}/convert-anyway`, "Queued: follow it on the Convert page");
+  act(".rv-dismiss", "", (id) => `/api/review/${id}/dismiss`, "Kept the original");
+}
+
 async function loadOverview() {
   loadAlerts();
   if (plexOn) loadPlexActivity();

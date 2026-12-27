@@ -488,4 +488,8 @@ def test_worker_clip_test_failure_skips_the_full_encode(setup, monkeypatch):
     assert probe.probe(str(src))["video"][0]["codec"] == "h264"
     assert db.one("SELECT no_convert FROM files WHERE path LIKE '%Hard%'")["no_convert"] == 1
     assert not [p for p in os.listdir(src.parent) if p.startswith(".nativarr")]
-    assert not [p for p in os.listdir(w.cfg.temp_folder()) if "clips" in p]
+    assert not [p for p in os.listdir(w.cfg.temp_folder()) if "clip" in p]   # clips and their pictures
+    # The Review page has it, with the clip's picture sent over from the worker.
+    [it] = setup["client"].get("/api/review").json()
+    assert it["kind"] == "clips" and it["samples"][0]["picture_url"], it
+    assert setup["client"].get(it["samples"][0]["picture_url"]).content[:2] == b"\xff\xd8"
