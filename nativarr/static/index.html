@@ -310,7 +310,61 @@
           </select>
         </label>
         <label>Lowest acceptable quality (VMAF, 0–100: 93+ looks identical, 85 minor differences, under 80 clearly worse) <input name="quality_min" type="number" min="50" max="99"></label>
-        <label>Backup folder for originals (leave empty to replace them) <input name="backup_dir" placeholder="/backup"></label>
+        <label>Backup folder for originals (leave empty to replace them)
+          <span class="row"><input name="backup_dir" placeholder="/media/.nativarr-backup" style="flex:1">
+            <button type="button" class="small" id="backup-suggest" title="A hidden folder next to your libraries: on the same disk, so keeping the original is instant, and Plex ignores it">Suggest one</button></span></label>
+        <p class="muted small-note" id="backup-note">With a backup folder, Use it anyway and every conversion can be undone: the original is moved there (instant on the same disk) instead of deleted.</p>
+        <label>Delete backups after (days, 0 = keep them) <input name="backup_days" type="number" min="0" max="3650"></label>
+        <label>Keep at least this much free space on each disk (GB) <input name="min_free_gb" type="number" min="0" max="10000"></label>
+        <label>When remote workers may convert
+          <select name="worker_schedule">
+            <option value="same">During the same hours as the NAS</option>
+            <option value="always">Any time</option>
+            <option value="custom">Their own hours…</option>
+          </select>
+        </label>
+        <div class="row" id="worker-hours">
+          <label>Workers from <input name="worker_schedule_start" type="time"></label>
+          <label>To <input name="worker_schedule_end" type="time"></label>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Animation, live action and 3D</h3>
+        <p class="muted small-note">Nativarr works out what each file is from Plex's genres and year, the library's setting below
+          (in Libraries), or the names, and suits the encode to it. The clip test still checks every result. You can also set
+          one file by hand in its details on the Library page.</p>
+        <label class="check"><input type="checkbox" name="content_aware"> Suit the encode to the kind of picture</label>
+        <ul class="muted small-note plain-list">
+          <li><b>Digital animation</b> (clean lines, no grain): x265's animation tuning and a smaller file, at quality + the number below.</li>
+          <li><b>Classic animation</b> (cel, shot on film, grainy: older anime and cartoons): x265's grain tuning at your quality, so the grain isn't smeared.</li>
+          <li><b>Live action</b>: your quality as set.</li>
+          <li><b>3D</b>: side-by-side and over-under keep their exact shape and 3D flag; 3D Blu-ray rips (MVC) aren't converted, since HEVC can't keep their second view.</li>
+        </ul>
+        <label>Digital animation: quality higher by (smaller files) <input name="animation_quality_offset" type="number" min="0" max="8"></label>
+        <label>Animation from before this year counts as classic <input name="classic_animation_before" type="number" min="1900" max="2100"></label>
+      </div>
+
+      <div class="card">
+        <h3>Notifications</h3>
+        <p class="muted small-note">Get a message when a conversion needs your review, fails, or the queue is done. Set up any of these.</p>
+        <label>Discord webhook URL <input name="notify_discord" type="password" autocomplete="off" placeholder="https://discord.com/api/webhooks/…"></label>
+        <label>ntfy topic URL (phone push, free: install the ntfy app and subscribe to the same topic) <input name="notify_ntfy" placeholder="https://ntfy.sh/pick-a-long-random-name"></label>
+        <label>Email to <input name="notify_email_to" type="email" placeholder="you@example.com"></label>
+        <div class="row">
+          <label>SMTP server <input name="smtp_host" placeholder="smtp.gmail.com"></label>
+          <label>Port <input name="smtp_port" type="number" min="1" max="65535" style="width:90px"></label>
+        </div>
+        <div class="row">
+          <label>SMTP user <input name="smtp_user" autocomplete="off"></label>
+          <label>SMTP password <input name="smtp_password" type="password" autocomplete="new-password"></label>
+          <label>From <input name="smtp_from" placeholder="(the user)"></label>
+        </div>
+        <label class="check"><input type="checkbox" name="notify_on_review"> When a conversion needs your review</label>
+        <label class="check"><input type="checkbox" name="notify_on_failed"> When a conversion fails</label>
+        <label class="check"><input type="checkbox" name="notify_on_queue_empty"> When the queue is done (a summary)</label>
+        <label class="check"><input type="checkbox" name="notify_on_done"> After every finished conversion</label>
+        <div class="row"><button type="button" class="small" id="notify-test">Save and send a test</button><span class="muted" id="notify-result"></span></div>
       </div>
 
       <div class="card">

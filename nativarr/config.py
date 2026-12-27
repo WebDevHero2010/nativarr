@@ -18,6 +18,8 @@ class Library(BaseModel):
     path: str
     type: Literal["movies", "tv"] = "movies"
     plex_section: str | None = None  # Plex section key, filled in by "Import from Plex"
+    # What's in it, for the encode settings: auto = from Plex's genres and the library's name
+    content: Literal["auto", "animation", "animation_classic", "animation_digital", "live"] = "auto"
 
 
 class PathMapping(BaseModel):
@@ -65,6 +67,32 @@ class Settings(BaseModel):
     worker_token: str = ""  # created the first time the Workers page is opened
     nas_converts_with_workers: bool = False  # False: the NAS leaves conversions to workers while one is online
     backup_dir: str = ""  # empty = originals are replaced, not kept
+    backup_days: int = 14  # backups older than this are deleted (0 = keep them all)
+    # When workers may convert: "same" hours as the NAS, "always", or their own "custom" hours
+    worker_schedule: Literal["same", "always", "custom"] = "same"
+    worker_schedule_start: str = "22:00"
+    worker_schedule_end: str = "07:00"
+    min_free_gb: int = 5  # leave at least this much free space on each disk an encode writes to
+    # Modern digital animation gets a smaller file with x265's animation tuning; classic (cel/film, grainy)
+    # animation gets x265's grain tuning at the quality as set; live action keeps the setting as it is. The
+    # clip test still checks the result either way.
+    content_aware: bool = True
+    animation_quality_offset: int = 2  # for digital animation
+    classic_animation_before: int = 2000  # animation from before this year counts as classic (cel/film)
+
+    # Notifications: when a conversion needs your review, fails, or the queue is done
+    notify_discord: str = ""  # Discord webhook URL
+    notify_ntfy: str = ""  # ntfy topic URL, e.g. https://ntfy.sh/my-nativarr
+    notify_email_to: str = ""
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_from: str = ""
+    notify_on_review: bool = True
+    notify_on_failed: bool = True
+    notify_on_done: bool = False  # every finished conversion
+    notify_on_queue_empty: bool = True
 
     # Renaming
     movie_folder_template: str = "{title} ({year}){ids}"

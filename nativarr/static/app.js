@@ -330,10 +330,20 @@ async function loadReview() {
     b.disabled = true;
     await api(url(b.dataset.id), { method: "POST" }); toast(done); loadReview(); pollStatus();
   })));
-  act(".rv-use", "Replace the original with the new file? (A copy of the original goes to the backup folder, if one is set in Settings.)", (id) => `/api/jobs/${id}/use-kept`, "Using the new file: follow it on the Convert page");
+  act(".rv-use", items.length && items[0].backup ? "Replace the original with the new file? The original is kept in your backup folder, so this can be undone."
+    : "Replace the original with the new file? There's no backup folder set in Settings, so the original will be gone for good.", (id) => `/api/jobs/${id}/use-kept`, "Using the new file: follow it on the Convert page");
   act(".rv-discard", "Delete the new file and keep the original?", (id) => `/api/jobs/${id}/discard-kept`, "Kept the original");
   act(".rv-anyway", "Convert this file without the picture check?", (id) => `/api/jobs/${id}/convert-anyway`, "Queued: follow it on the Convert page");
   act(".rv-dismiss", "", (id) => `/api/review/${id}/dismiss`, "Kept the original");
+}
+
+function NAS_VERSION() { return (window.NATIVARR_VERSION || "").replace(/^v/, ""); }
+function workerBehind(v) {
+  // A worker older than the NAS: offer the new Setup. (Not newer, and not unknown.)
+  const a = String(v || "").split(".").map(Number), b = NAS_VERSION().split(".").map(Number);
+  if (!v || !b[0] && b[0] !== 0 || a.some(isNaN) || b.some(isNaN)) return false;
+  for (let i = 0; i < Math.max(a.length, b.length); i++) { const x = a[i] || 0, y = b[i] || 0; if (x !== y) return x < y; }
+  return false;
 }
 
 async function loadOverview() {
@@ -554,11 +564,20 @@ async function showDetail(id) {
     <div>Size</div><div>${gb(f.size)}${p.duration ? " · " + Math.round(p.duration / 60) + " min" : ""}${p.bitrate ? " · " + (p.bitrate / 1e6).toFixed(1) + " Mbps" : ""}</div>
     ${f.probe ? `<div>Container</div><div>${esc(containerName(p.container))}</div><div>Video</div><div>${v}</div><div>Audio</div><div>${au}</div><div>Subtitles</div><div>${su}</div>` : ""}</div>
     ${a.needs && a.needs.kind !== "none" ? `<div class="need-box"><span class="nchip ${a.needs.kind}">${esc(a.needs.label)}</span> ${esc(a.needs.detail)}</div>` : ""}
+    ${f.picture ? `<div class="need-box picture-box"><b>Picture:</b> ${esc(f.picture.label)} <span class="muted">(${esc(f.picture.why)}${f.picture.three_d ? "; " + esc(f.picture.why_3d) : ""})</span>
+      <label class="inline">Set it by hand <select id="d-content"><option value="auto">Auto</option><option value="animation_classic">Classic animation (grainy)</option><option value="animation_digital">Digital animation</option><option value="live">Live action</option></select></label></div>` : ""}
     ${!f.probe ? "" : `<h4>Findings</h4>`}${!f.probe ? "" : a.issues.length ? a.issues.map((i) => `<div class="issue"><span class="pill ${i.severity}">${i.severity}</span><div>${esc(i.message)}<div class="muted">${esc(i.fix)}</div></div></div>`).join("") : '<p class="muted">Direct plays with no issues.</p>'}
     ${f.probe_error ? `<div class="error-box"><b>Couldn't read this file:</b> ${esc(f.error_explained)}<div class="muted" style="font-size:12px;margin-top:4px">ffmpeg said: ${esc(f.probe_error)}</div><div class="muted" style="font-size:12px;margin-top:4px">Fix it by replacing the file (for example, download it again), or ignore or delete it below.</div></div>` : ""}
     ${f.ignored ? `<p class="muted">This file is <b>ignored</b>: it's left out of reports, counts, conversions and scans.</p>` : ""}
     ${p.deep ? deepHtml(p.deep) : ""}
     <div class="row">${a.fix ? `<button class="primary" id="d-fix" title="${a.fix.action === "relabel" ? "Rewrites the level in the video headers. Nothing is re-encoded." : "Re-encodes the video to plain HEVC the device can decode. Kept even if it isn't smaller."}">${esc(a.fix.label)}</button>` : ""}${f.savings ? `<button class="${a.fix ? "" : "primary"}" id="d-queue">Convert to HEVC</button>` : ""}<button id="d-recheck">Re-check this file</button>${plexOn ? `<button id="d-plex" title="Plex decides direct play from what it stored about the file. Use this after a file was fixed or replaced.">Make Plex re-read this file</button>` : ""}<button id="d-ignore">${f.ignored ? "Stop ignoring" : "Ignore"}</button><button id="d-delete" class="danger">Delete file</button>${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-repair" title="Rebuilds the video's stream headers without re-encoding. Fast and lossless.">Repair</button>` : ""}${f.test_clips ? `<button id="d-clips-del" title="Remove the Nativarr Test Clips folder for this library">Delete test clips (${f.test_clips})</button>` : ""}${f.probe ? `<button id="d-clip" title="Copies the first 10 minutes with rebuilt headers and simple audio, so you can test it on your TV">Make test clip</button>` : ""}${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-deep">${p.deep ? "Run deep check again" : "Deep check"}</button>` : ""}</div>`;
+  if ($("#d-content")) {
+    $("#d-content").value = f.content || "auto";
+    $("#d-content").addEventListener("change", () => run(async () => {
+      await api(`/api/files/${f.id}/content`, { method: "PUT", body: { content: $("#d-content").value } });
+      toast("Saved: used for this file's next conversion"); showDetail(f.id);
+    }));
+  }
   $("#d-plex")?.addEventListener("click", () => run(async () => {
     const b = $("#d-plex"); b.disabled = true; b.textContent = "Asking Plex…";
     try { await api(`/api/files/${f.id}/plex-analyze`, { method: "POST" }); toast("Plex is re-reading the file. Give it a minute, then play it again."); b.textContent = "Plex is re-reading it"; }
@@ -868,7 +887,8 @@ async function loadWorkers() {
       <div class="name"><span class="odot ${w.online ? "on" : ""}"></span>${esc(w.name)} <span class="muted" style="font-weight:400">${esc(w.platform || "")}</span>${w.paused ? ' <span class="pill warning">paused</span>' : ""}</div>
       <div class="acts">${w.paused ? `<button class="small" data-wact="resume" data-id="${esc(w.id)}">Resume</button>` : `<button class="small" data-wact="pause" data-id="${esc(w.id)}">Pause</button>`}
         <button class="small danger" data-wact="remove" data-id="${esc(w.id)}" data-name="${esc(w.name)}">Remove</button></div>
-      <div class="muted">${esc((w.hardware || []).join(", ") || "Hardware unknown")} · v${esc(w.version || "?")}</div>
+      <div class="muted">${esc((w.hardware || []).join(", ") || "Hardware unknown")} · v${esc(w.version || "?")}${workerBehind(w.version)
+        ? ` · <a class="update-link" href="https://github.com/WebDevHero2010/nativarr/releases/latest/download/Nativarr-Worker-Setup.exe" title="This worker is older than the NAS (v${esc(NAS_VERSION())}). Run the new Setup on that computer: it upgrades in place and keeps its settings.">Update available: download Setup</a>` : ""}</div>
       <div>${job && w.online ? `<span class="bar"><div style="width:${job.progress}%"></div></span>${job.progress.toFixed(0)}% · ${esc(job.path.split("/").pop())}` : `<span class="muted">${esc(state)}</span>`}
         ${w.done ? `<span class="muted"> · ${num(w.done)} converted, ${gb(w.saved)} saved</span>` : ""}</div>
     </div>`;
@@ -937,8 +957,8 @@ $("#pb-transcodes").addEventListener("change", loadPlayback);
 let settings = null;
 function libLine(l = { path: "", type: "movies" }) {
   const div = document.createElement("div"); div.className = "libline";
-  div.innerHTML = `<input class="lp" value="${esc(l.path)}" placeholder="/media/Movies">${l.plex_section ? `<span class="pill ok" title="Linked to Plex library ${esc(l.plex_section)}">Plex ✓</span>` : ""}<select class="lt"><option value="movies">Movies</option><option value="tv">TV shows</option></select><button type="button" class="small rm">Remove</button>`;
-  $(".lt", div).value = l.type; div.dataset.section = l.plex_section || "";
+  div.innerHTML = `<input class="lp" value="${esc(l.path)}" placeholder="/media/Movies">${l.plex_section ? `<span class="pill ok" title="Linked to Plex library ${esc(l.plex_section)}">Plex ✓</span>` : ""}<select class="lt"><option value="movies">Movies</option><option value="tv">TV shows</option></select><select class="lc" title="What's in it, for the encode settings"><option value="auto">Auto (Plex, year, names)</option><option value="animation">Animation (classic or digital by year)</option><option value="animation_classic">Classic animation (grainy)</option><option value="animation_digital">Digital animation</option><option value="live">Live action</option></select><button type="button" class="small rm">Remove</button>`;
+  $(".lt", div).value = l.type; $(".lc", div).value = l.content || "auto"; div.dataset.section = l.plex_section || "";
   $(".rm", div).addEventListener("click", () => div.remove());
   $("#libs").appendChild(div);
 }
@@ -968,6 +988,7 @@ async function loadSettings() {
     if (el.type === "checkbox") el.checked = !!s[el.name]; else el.value = s[el.name];
   }
   $("#libs").innerHTML = ""; s.libraries.forEach(libLine);
+  workerHours();
   $("#maps").innerHTML = ""; s.path_mappings.forEach(mapLine);
   $("#hook-url").textContent = location.origin + "/api/hooks/new-files";
   const nf = st.new_files || {};
@@ -984,7 +1005,7 @@ function collect() {
     if (!el.name) continue;
     out[el.name] = el.type === "checkbox" ? el.checked : el.type === "number" ? Number(el.value) : el.value;
   }
-  out.libraries = $$("#libs .libline").map((d) => ({ path: $(".lp", d).value.trim(), type: $(".lt", d).value, plex_section: d.dataset.section || null })).filter((l) => l.path);
+  out.libraries = $$("#libs .libline").map((d) => ({ path: $(".lp", d).value.trim(), type: $(".lt", d).value, content: $(".lc", d).value, plex_section: d.dataset.section || null })).filter((l) => l.path);
   out.path_mappings = $$("#maps .mapline").map((d) => ({ plex: $(".mp", d).value.trim(), local: $(".ml", d).value.trim() })).filter((m) => m.plex && m.local);
   return out;
 }
@@ -993,6 +1014,23 @@ $("#settings-form").addEventListener("submit", (e) => { e.preventDefault(); run(
   $("#save-msg").textContent = "Saved"; setTimeout(() => ($("#save-msg").textContent = ""), 2500); loadSettings();
 }); });
 $("#add-map").addEventListener("click", () => mapLine());
+function workerHours() { $("#worker-hours").classList.toggle("hidden", $("[name=worker_schedule]").value !== "custom"); }
+$("[name=worker_schedule]").addEventListener("change", workerHours);
+$("#backup-suggest").addEventListener("click", () => {
+  const first = $$("#libs .lp").map((i) => i.value.trim()).find(Boolean);
+  if (!first) { toast("Add a library first"); return; }
+  const parent = first.replace(/[\\/]+$/, "").replace(/[\\/][^\\/]*$/, "") || "/media";
+  $("[name=backup_dir]").value = parent + "/.nativarr-backup";
+  toast("Suggested. Save settings to use it.");
+});
+$("#notify-test").addEventListener("click", () => run(async () => {
+  await api("/api/settings", { method: "PUT", body: collect() });
+  $("#notify-result").textContent = "Sending…";
+  try {
+    const r = await api("/api/notify/test", { method: "POST" });
+    $("#notify-result").textContent = "Sent to " + r.sent.join(", ") + ". Check that it arrived.";
+  } catch (e) { $("#notify-result").textContent = e.message; }
+}));
 $("#plex-test").addEventListener("click", () => run(async () => {
   const c = collect(); $("#plex-result").textContent = "Testing…";
   try {

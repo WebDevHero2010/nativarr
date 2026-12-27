@@ -493,3 +493,49 @@ def test_worker_clip_test_failure_skips_the_full_encode(setup, monkeypatch):
     [it] = setup["client"].get("/api/review").json()
     assert it["kind"] == "clips" and it["samples"][0]["picture_url"], it
     assert setup["client"].get(it["samples"][0]["picture_url"]).content[:2] == b"\xff\xd8"
+
+
+@pytest.mark.skipif(not __import__("nativarr.handbrake", fromlist=["find"]).find(), reason="HandBrakeCLI not installed")
+def test_worker_keeps_3d_and_gets_the_animation_settings(setup):
+    """A side-by-side 3D cartoon through HandBrake on a worker: animation settings, 3D flag kept."""
+    from nativarr import config, converter, db, handbrake, probe, scanner
+    movies = setup["movies"]
+    src = movies / "Cartoon Animation (2015)" / "Cartoon Animation (2015) 3D SBS.mkv"
+    src.parent.mkdir(parents=True)
+    subprocess.run([converter.FFMPEG, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=3",
+                    "-c:v", "libx264", "-b:v", "6M", "-metadata:s:v:0", "stereo_mode=left_right", str(src)], check=True)
+    config.save(config.load().model_copy(update={"quality_check": "off"}))
+    db.execute("DELETE FROM files")
+    scanner.run_scan()
+    converter.enqueue([db.one("SELECT id FROM files WHERE path LIKE '%Cartoon%'")["id"]])
+    w = setup["worker"]
+    w.hb = handbrake.find()
+    job = _claim(w)
+    assert job["tune"] == "animation" and job["quality"] == config.load().quality + 2, job
+    assert job["stereo_mode"] == "left_right" and job["min_free_gb"] == 5
+    w.run_job(job)
+    j = _settled()
+    assert j["status"] == "done", j
+    v = probe.probe(str(src))["video"][0]
+    assert v["codec"] == "hevc" and v["stereo_mode"] == "left_right" and (v["width"], v["height"]) == (640, 360)
+    text = " | ".join(e["text"] for e in setup["client"].get(f"/api/jobs/{job['id']}/events").json())
+    assert "Digital animation" in text and "3D side by side" in text and "keeps its exact shape" in text, text
+
+
+def test_worker_checks_its_own_free_space(setup, monkeypatch):
+    from collections import namedtuple
+    from nativarr import converter, db, scanner, worker
+    src = setup["movies"] / "Roomy (2011)" / "Roomy (2011).mkv"
+    src.parent.mkdir(parents=True)
+    subprocess.run([converter.FFMPEG, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=1",
+                    "-c:v", "libx264", str(src)], check=True)
+    db.execute("DELETE FROM files")
+    scanner.run_scan()
+    converter.enqueue([db.one("SELECT id FROM files WHERE path LIKE '%Roomy%'")["id"]])
+    w = setup["worker"]
+    job = _claim(w)
+    usage = namedtuple("usage", "total used free")
+    monkeypatch.setattr(worker.shutil, "disk_usage", lambda p: usage(10, 10, 1000))
+    w.run_job(job)
+    j = db.one("SELECT * FROM jobs WHERE id=?", (job["id"],))
+    assert j["status"] == "failed" and "Not enough free space on this computer" in j["message"], j

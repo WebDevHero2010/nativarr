@@ -16,7 +16,7 @@ import threading
 import time
 from typing import Any
 
-from . import __version__, config, converter, db, probe
+from . import __version__, config, content, converter, db, probe
 
 log = logging.getLogger("nativarr.remote")
 
@@ -221,7 +221,7 @@ def claim(wid: str) -> dict[str, Any]:
         if not candidates:
             _touch(wid, "Waiting for work")
             return {"job": None, "reason": "Nothing in the queue"}
-        reason = converter._blocked(s, candidates[0])
+        reason = converter._blocked(s, candidates[0], worker=True)
         if reason:
             _touch(wid, reason)
             return {"job": None, "reason": reason}
@@ -232,6 +232,25 @@ def claim(wid: str) -> dict[str, Any]:
                 db.execute("UPDATE jobs SET status='failed', message=?, finished_at=? WHERE id=?",
                            ("File no longer exists (renamed or deleted?)", db.now(), job["id"]))
                 continue
+            try:
+                info = probe.probe(src)
+            except probe.ProbeError:
+                info = {}
+            kind_c = content.for_file(src, info, s) if info else {}
+            blocked = content.blocks_conversion(kind_c) if kind_c and job["kind"] != "fix" else None
+            if blocked:
+                db.execute("UPDATE files SET no_convert=1, savings=0 WHERE id=?", (job["file_id"],))
+                db.execute("UPDATE jobs SET status='skipped', message=?, finished_at=? WHERE id=?",
+                           (blocked, db.now(), job["id"]))
+                converter.event(job["id"], f"Skipped: {blocked}")
+                continue
+            space = converter.space_problem(src, os.path.getsize(src), s, staging_too=True)
+            if space:
+                db.execute("UPDATE jobs SET status='failed', message=?, finished_at=? WHERE id=?",
+                           (space, db.now(), job["id"]))
+                converter.event(job["id"], space, "error")
+                continue
+            adj = content.adjust(kind_c, s) if kind_c and job["kind"] != "fix" else {"quality": s.quality, "tune": None, "note": ""}
             taken = db.execute("UPDATE jobs SET status='running', worker=?, lease_until=?, started_at=?, progress=0, "
                                "message=?, path=? WHERE id=? AND status='queued'",
                                (wid, db.now() + LEASE_SECONDS, db.now(), f"Sent to {w['name']}", src, job["id"]))
@@ -240,11 +259,14 @@ def claim(wid: str) -> dict[str, Any]:
             _remove_staged(job["id"], src)  # leftovers from an earlier attempt
             _touch(wid, f"Converting {os.path.basename(src)}", job["id"])
             converter.event(job["id"], f"Sent to {w['name']}")
+            if adj["note"]:
+                converter.event(job["id"], adj["note"])
             return {"job": {"id": job["id"], "path": src, "staged_name": staged_name(job["id"], src),
                             "video_staged_name": video_staged_name(job["id"]),
                             "kind": job["kind"] or "convert", "max_growth": converter.FIX_MAX_GROWTH,
-                            "quality": s.quality, "min_savings_percent": s.min_savings_percent,
-                            "size": os.path.getsize(src),
+                            "quality": adj["quality"], "tune": adj["tune"], "min_savings_percent": s.min_savings_percent,
+                            "size": os.path.getsize(src), "min_free_gb": s.min_free_gb,
+                            "stereo_mode": ((info.get("video") or [{}])[0]).get("stereo_mode"),
                             "clip_test": {"mode": s.quality_check, "min": s.quality_min,
                                           "force": bool(job.get("force")), "nas_cuts": True}}}
     _touch(wid, "Waiting for work")
@@ -364,7 +386,8 @@ def _finish_remote(job: dict[str, Any], w: dict[str, Any], wid: str, produced: s
                                     "the original is)")
             db.execute("UPDATE jobs SET message=? WHERE id=?", ("Putting the original tracks back", job_id))
             full = staged_path(job_id, src)
-            r = subprocess.run(handbrake.remux_command(converter.FFMPEG, produced, src, full),
+            stereo = ((probe.probe(src).get("video") or [{}])[0]).get("stereo_mode")
+            r = subprocess.run(handbrake.remux_command(converter.FFMPEG, produced, src, full, stereo),
                                capture_output=True, text=True, errors="replace")
             try:
                 os.remove(produced)

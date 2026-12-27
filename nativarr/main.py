@@ -18,7 +18,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import (__version__, analyze, config, converter, db, headers, playback, plex, posters, probe, profiles,
-               logbuf, remote, renamer, review, scanner, testclip, updates)
+               logbuf, notify, remote, renamer, review, scanner, testclip, updates)
 
 logging.basicConfig(level=os.environ.get("NATIVARR_LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -62,6 +62,7 @@ def startup() -> None:
     threading.Thread(target=scanner.scheduler_loop, daemon=True, name="scheduler").start()
     threading.Thread(target=playback.loop, daemon=True, name="playback").start()
     threading.Thread(target=updates.loop, daemon=True, name="updates").start()
+    notify.start()
     log.info("Nativarr %s started. Config: %s", __version__, config.CONFIG_DIR)
 
 
@@ -255,7 +256,19 @@ def file_detail(fid: int):
     r["sidecars"] = [os.path.basename(p) for p in renamer.sidecars(r["path"])] if os.path.exists(r["path"]) else []
     clips = testclip.clip_dir(r["library"])
     r["test_clips"] = sum(len(f) for _, _, f in os.walk(clips)) if os.path.isdir(clips) else 0
+    from . import content
+    r["picture"] = content.classify(r["path"], r["probe"] or {}, override=r.get("content"))
     return r
+
+
+@app.put("/api/files/{fid}/content")
+def set_file_content(fid: int, data: dict = Body(...)):
+    """Set what kind of picture a file has, for its encode settings (or back to auto)."""
+    value = data.get("content") or None
+    if value not in (None, "auto", "animation_classic", "animation_digital", "live"):
+        raise HTTPException(400, "Unknown picture type")
+    db.execute("UPDATE files SET content=? WHERE id=?", (None if value == "auto" else value, fid))
+    return {"ok": True}
 
 
 NO_POSTER = bytes.fromhex("47494638396101000100800000000000ffffff21f90401000000002c00000000010001000002024401003b")
@@ -523,16 +536,18 @@ def scan_stop():
 def get_settings():
     data = config.load().model_dump()
     data.pop("worker_token", None)  # shown on the Workers page instead
-    if data["plex_token"]:
-        data["plex_token"] = TOKEN_MASK
+    for secret in ("plex_token", "smtp_password", "notify_discord"):  # never sent back to the page
+        if data.get(secret):
+            data[secret] = TOKEN_MASK
     return data
 
 
 @app.put("/api/settings")
 def put_settings(data: dict = Body(...)):
     current = config.load()
-    if data.get("plex_token") == TOKEN_MASK:
-        data["plex_token"] = current.plex_token
+    for secret in ("plex_token", "smtp_password", "notify_discord"):
+        if data.get(secret) == TOKEN_MASK:
+            data[secret] = getattr(current, secret)
     data.pop("worker_token", None)  # only changed with "New token" on the Workers page
     try:
         new = config.Settings.model_validate({**current.model_dump(), **data})
@@ -696,6 +711,18 @@ def add_jobs(data: dict = Body(...)):
 def cancel_job(jid: int):
     converter.cancel(jid)
     return {"ok": True}
+
+
+@app.post("/api/notify/test")
+def notify_test():
+    """Send a test notification to every channel that's set up, with what's in Settings now."""
+    s = config.load()
+    if not notify.channels(s):
+        raise HTTPException(400, "No notifications are set up yet: add a Discord webhook, an ntfy topic or email")
+    errors = notify.send("Test notification", "Nativarr can reach you here. 🎬", s)
+    if errors:
+        raise HTTPException(502, "; ".join(errors))
+    return {"sent": notify.channels(s)}
 
 
 @app.get("/api/review")

@@ -268,6 +268,8 @@ def estimate_savings(info: dict[str, Any], settings: Any = None) -> dict[str, An
         return {**no, "reason": "No video"}
     v = videos[0]
     codec = v.get("codec")
+    if v.get("stereo") == "mvc":
+        return {**no, "reason": "3D Blu-ray (MVC): converting would lose the 3D"}
     if codec not in SHRINKABLE:
         return {**no, "reason": f"Already {codec_name(codec)}" if codec else "Unknown codec"}
     size = info.get("size") or 0

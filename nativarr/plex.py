@@ -322,6 +322,7 @@ def _build_metadata() -> dict[str, dict[str, Any]]:
                 items = _get_all(f"/library/sections/{sec['key']}/all", s, type=1, includeGuids=1)
                 for m in items:
                     meta = {"kind": "movie", "title": m.get("title"), "year": m.get("year"), "ids": _guids(m),
+                            "genres": [g.get("tag") for g in m.get("Genre") or []],
                             "edition": m.get("editionTitle"), "section": sec["key"], "thumb": m.get("thumb"),
                             "rating_key": m.get("ratingKey")}
                     for media in m.get("Media", []):
@@ -336,6 +337,7 @@ def _build_metadata() -> dict[str, dict[str, Any]]:
                 for e in eps:
                     show = shows.get(e.get("grandparentRatingKey"), {})
                     meta = {"kind": "episode", "show": e.get("grandparentTitle"), "year": show.get("year"),
+                            "genres": [g.get("tag") for g in show.get("Genre") or []],
                             "ids": _guids(show), "season": e.get("parentIndex"), "episode": e.get("index"),
                             "episode_title": e.get("title"), "section": sec["key"],
                             "thumb": show.get("thumb") or e.get("grandparentThumb"),
