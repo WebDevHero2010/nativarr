@@ -140,7 +140,7 @@ def fix_bitrate(info: dict, path: str | None = None) -> int | None:
     path: measure the video's bitrate from the file when it doesn't record it (estimating from the whole file
     would count the audio as video: Beyblade)."""
     v = (info.get("video") or [{}])[0]
-    src = v.get("bitrate") or (probe.measure_video_bitrate(path) if path else None) or source_video_bps(info)
+    src = v.get("bitrate") or (probe.measure_video_bitrate(path, info) if path else None) or source_video_bps(info)
     if not src or src < 100_000:
         return None
     target = src * FIX_BITRATE_FACTOR.get(v.get("codec") or "", 0.8)
@@ -634,7 +634,7 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
             event(jid, "Interlaced video: deinterlacing at the original frame rate")
         job = {**job, "picture_filter": vf}
     if fix and not (info.get("video") or [{}])[0].get("bitrate"):
-        measured = probe.measure_video_bitrate(src)  # MKVs often don't record it; the whole file's would count audio
+        measured = probe.measure_video_bitrate(src, info)  # MKVs often don't record it; the whole file's would count audio
         if measured:
             info = {**info, "video": [{**info["video"][0], "bitrate": measured}, *info["video"][1:]]}
             event(jid, f"Measured the original video's bitrate: {measured / 1e6:.2f} Mbps")
