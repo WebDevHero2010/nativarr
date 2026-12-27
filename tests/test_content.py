@@ -105,7 +105,7 @@ def test_nas_job_suits_the_encode_keeps_3d_and_skips_mvc(env, monkeypatch):
     ev = " | ".join(e["text"] for e in db.rows("SELECT text FROM job_events WHERE job_id=?", (demon["id"],)))
     assert "Digital animation (the name says so (Anime), from 2019" in ev and "quality 26 instead of 24" in ev, ev
     cmd = [c for c in seen if "Demon" in c[0]][0]
-    assert cmd[3].quality == 26 and cmd[6] == "animation"
+    assert cmd[3].quality == 26 and cmd[6] == "animation" and cmd[7] is None
     assert "-tune" in real(*cmd)[0] and real(*cmd)[0][real(*cmd)[0].index("-tune") + 1] == "animation"
     avatar = jobs["Avatar (2009) 3D HSBS.mkv"]
     assert avatar["status"] == "done", avatar

@@ -29,7 +29,7 @@ from typing import Any, Callable
 
 import httpx
 
-from . import __version__, cliptest, config, converter, handbrake, probe
+from . import __version__, cliptest, config, converter, handbrake, probe, telecine
 
 log = logging.getLogger("nativarr.worker")
 
@@ -322,7 +322,21 @@ class Worker:
             send_video = False
             clip = None  # the clip test's result, when the settings were tested on short clips first
             ct = {**(job.get("clip_test") or {}), "tune": job.get("tune")} if job.get("clip_test") else {}  # 0.8.5+ NAS
-            if self.hb and ct and ct.get("mode") != "off" and not ct.get("force") and not fix:
+            # Telecined film (NTSC DVDs, US TV masters) gets its film frames back with ffmpeg; other interlaced
+            # video is deinterlaced (HandBrake's decomb, or ffmpeg's without HandBrake).
+            vf, use_hb = None, bool(self.hb)
+            if not fix and telecine.candidate(info):
+                with self._heartbeat(jid, 0, "Checking the fields for telecined film", encoder):
+                    tc = telecine.check_source(converter.FFMPEG, src, info)
+                self._note(jid, telecine.note(tc, info))
+                vf, use_hb = telecine.plan(info, tc, bool(self.hb))
+                if self.hb and not use_hb:
+                    self._note(jid, "Encoding with ffmpeg on this computer's GPU for this file, since its film frames "
+                                    "are restored with ffmpeg's field matching")
+            elif not fix and not self.hb and (info.get("video") or [{}])[0].get("interlaced"):
+                vf = telecine.FFMPEG_DEINTERLACE
+            ct["vf"], ct["use_hb"] = vf, use_hb
+            if ct and ct.get("mode") and ct.get("mode") != "off" and not ct.get("force") and not fix:
                 try:
                     clip = self._clip_test(src, jid, encoder, settings, info, ct)
                 except cliptest.ClipTestError as e:
@@ -349,7 +363,7 @@ class Worker:
                     return
                 if clip:
                     settings = settings.model_copy(update={"quality": clip["quality"]})
-            if self.hb:
+            if use_hb:
                 # Nativarr 0.8.3+ puts the original's other tracks back itself (it has the original on its own
                 # disk), so only the new video crosses the network.
                 send_video = _version(self.server_version) >= (0, 8, 3)
@@ -358,7 +372,7 @@ class Worker:
                                                        stereo_mode=job.get("stereo_mode"))
                 send_video = send_video and ok
             for cmd in ([] if ok else converter.build_commands(src, str(tmp), encoder, settings, info, fix,
-                                                               job.get("tune"))):
+                                                               job.get("tune"), vf)):
                 code, err = self._encode(cmd, jid, info, encoder)
                 if code == 0:
                     ok = True
@@ -393,7 +407,8 @@ class Worker:
             result = self._retry(lambda: self.server.call("complete", job_id=jid, encoder=used,
                                                           deinterlaced=deint[0], frames=deint[1],
                                                           video_only=send_video, clip_checked=bool(clip),
-                                                          clip_summary=clip["summary"] if clip else None))
+                                                          clip_summary=clip["summary"] if clip else None,
+                                                          picture_filter=vf))
             self._set("idle", f"{name}: {result.get('message') or result.get('status')}", progress=None)
             self.state["last"] = {"name": name, "status": result.get("status"), "message": result.get("message")}
             self._remove(str(tmp))  # the NAS has its copy; free the temp space before the next job
@@ -416,9 +431,12 @@ class Worker:
 
     def _clip_test(self, src: str, jid: int, encoder: str, settings: config.Settings, info: dict,
                    ct: dict[str, Any]) -> dict[str, Any]:
-        """Try the HandBrake settings on short clips first, raising the quality until they pass."""
+        """Try the encode settings on short clips first, raising the quality until they pass. With HandBrake,
+        or with ffmpeg (and a picture filter such as detelecine) when ct['use_hb'] is False."""
+        use_hb = ct.get("use_hb", bool(self.hb)) and bool(self.hb)
+        vf = ct.get("vf")
         hb_enc = handbrake.encoder_for(encoder, info)
-        used = handbrake.label(hb_enc)
+        used = handbrake.label(hb_enc) if use_hb else encoder
         ten_bit = ((info.get("video") or [{}])[0].get("bit_depth") or 8) > 8
         work = cliptest.workdir_for(self.cfg.temp_folder(), jid)
 
@@ -427,11 +445,23 @@ class Worker:
                                   timeout=1800, creationflags=probe.NO_WINDOW)
 
         def encode(clip: str, out: str, q: int) -> tuple[bool, str, tuple[int, int]]:
-            r = hb_run(handbrake.video_command(self.hb, clip, out, hb_enc, q, ct.get("tune")))  # type: ignore[arg-type]
-            return r.returncode == 0, (r.stderr.strip().splitlines() or [""])[-1][:300], handbrake.deinterlaced(r.stderr)
+            if use_hb:
+                r = hb_run(handbrake.video_command(self.hb, clip, out, hb_enc, q, ct.get("tune")))  # type: ignore[arg-type]
+                return (r.returncode == 0, (r.stderr.strip().splitlines() or [""])[-1][:300],
+                        handbrake.deinterlaced(r.stderr))
+            last = "ffmpeg failed"
+            for cmd in converter.build_commands(clip, out, encoder, settings.model_copy(update={"quality": q}),
+                                                info, False, ct.get("tune"), vf):
+                r = hb_run(cmd)
+                if r.returncode == 0 and os.path.exists(out):
+                    return True, "", (0, 0)
+                last = (r.stderr.strip().splitlines() or ["ffmpeg failed"])[-1][:300]
+            return False, last, (0, 0)
 
         def reference(clip: str, out: str) -> bool:
-            return hb_run(cliptest.handbrake_reference_command(self.hb, clip, out, ten_bit)).returncode == 0  # type: ignore[arg-type]
+            cmd = (cliptest.handbrake_reference_command(self.hb, clip, out, ten_bit) if use_hb  # type: ignore[arg-type]
+                   else telecine.reference_command(converter.FFMPEG, clip, out, vf or ""))
+            return hb_run(cmd).returncode == 0
 
         def check() -> None:
             if self.stop_event.is_set():
@@ -442,8 +472,10 @@ class Worker:
             with self._heartbeat(jid, 0, "Testing the settings on short clips", used):
                 ready = self._clips_from_nas(jid, check) if ct.get("nas_cuts") else None
                 shots = os.path.join(str(self.cfg.temp_folder()), f"job-{jid}-clip{{n}}.jpg")
+                searchable = use_hb or encoder in ("libx265", "hevc_nvenc") or not converter.size_budget(info)
                 result = cliptest.run(converter.FFMPEG, src, info, work, settings.quality, float(ct.get("min") or 85),
-                                      encode, reference, search=True, note=lambda text: self._note(jid, text),
+                                      encode, reference if (use_hb or vf) else None, search=searchable,
+                                      note=lambda text: self._note(jid, text),
                                       check=check, clips=ready, pictures=shots)
         except subprocess.TimeoutExpired as e:
             raise cliptest.ClipTestError(f"a clip took too long ({e})") from e

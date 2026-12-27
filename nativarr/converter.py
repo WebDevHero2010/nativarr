@@ -12,7 +12,7 @@ import time
 from datetime import datetime
 from typing import Any
 
-from . import config, content, db, plex, probe, review, scanner
+from . import config, content, db, plex, probe, review, scanner, telecine
 from .probe import NO_WINDOW
 
 log = logging.getLogger("nativarr.convert")
@@ -145,7 +145,7 @@ def size_budget(info: dict, fix: bool = False) -> dict | None:
 
 
 def build_commands(src: str, dst: str, encoder: str, s: config.Settings, info: dict,
-                   fix: bool = False, tune: str | None = None) -> list[list[str]]:
+                   fix: bool = False, tune: str | None = None, vf: str | None = None) -> list[list[str]]:
     """Return one or more ffmpeg commands to try in order (hardware decode first, then fallbacks).
     fix=True: a playback fix, so the result must be plain 4:2:0 video and needn't be much smaller."""
     attempts = _build_commands(src, dst, encoder, s, info, fix, tune)
@@ -154,6 +154,22 @@ def build_commands(src: str, dst: str, encoder: str, s: config.Settings, info: d
         # problem being fixed, so convert in software first.
         plain = [a for a in attempts if "-hwaccel_output_format" not in a and "d3d11va" not in a]
         attempts = plain or attempts
+    if vf:
+        # A picture filter (detelecine, deinterlace) works on frames in memory, so decoding goes through the
+        # CPU, and the filter runs before any upload to the GPU.
+        filtered = []
+        for a in attempts:
+            if "-hwaccel_output_format" in a:
+                continue
+            a = list(a)
+            if "-vf" in a:
+                i = a.index("-vf")
+                a[i + 1] = f"{vf},{a[i + 1]}"
+            else:
+                i = a.index("-i") + 2
+                a[i:i] = ["-vf", vf]
+            filtered.append(a)
+        attempts = filtered or attempts
     return attempts
 
 
@@ -566,7 +582,7 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
     event(jid, f"Started on the NAS with {ENCODER_NAMES.get(encoder, encoder)}"
                + (f", level relabel to {level:g}" if level else ""))
     config.CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    tune = None
+    tune, vf = None, None
     if not repair:
         space = space_problem(src, os.path.getsize(src), s, temp_dir=str(config.CACHE_DIR))
         if space:
@@ -581,9 +597,17 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
         if adj["note"]:
             event(jid, adj["note"])
         s, tune = s.model_copy(update={"quality": adj["quality"]}), adj["tune"]
+        if telecine.candidate(info):
+            tc = telecine.check_source(FFMPEG, src, info)
+            event(jid, telecine.note(tc, info))
+            vf, _hb = telecine.plan(info, tc, False)
+        elif (info.get("video") or [{}])[0].get("interlaced"):
+            vf = telecine.FFMPEG_DEINTERLACE
+            event(jid, "Interlaced video: deinterlacing at the original frame rate")
+        job = {**job, "picture_filter": vf}
     if not repair and not fix and s.quality_check != "off" and not job.get("force"):
         try:
-            clip = clip_test_here(jid, src, info, encoder, s, tune)
+            clip = clip_test_here(jid, src, info, encoder, s, tune, vf)
         except _Stopped:
             return finish("cancelled")
         if clip:
@@ -600,7 +624,8 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
     tmp = str(config.CACHE_DIR / f"job-{jid}{ext}")
     err = "ffmpeg failed"
     ok = False
-    commands = repair_commands(src, tmp, info, level) if repair else build_commands(src, tmp, encoder, s, info, fix, tune)
+    commands = (repair_commands(src, tmp, info, level) if repair
+                else build_commands(src, tmp, encoder, s, info, fix, tune, vf))
     for cmd in commands:
         log.info("Encoding %s with %s", src, encoder)
         fps = float((info.get("video") or [{}])[0].get("fps") or 0)
@@ -665,7 +690,7 @@ def clip_failed_message(summary: str) -> str:
 
 
 def clip_test_here(jid: int, src: str, info: dict, encoder: str, s: config.Settings,
-                   tune: str | None = None) -> dict | None:
+                   tune: str | None = None, vf: str | None = None) -> dict | None:
     """The clip test on the NAS, with the NAS's own ffmpeg settings. None if it couldn't run (the whole file
     is then checked afterwards, as before). Raises _Stopped if the job was cancelled meanwhile."""
     from . import cliptest
@@ -674,7 +699,7 @@ def clip_test_here(jid: int, src: str, info: dict, encoder: str, s: config.Setti
 
     def encode(clip: str, out: str, q: int) -> tuple[bool, str, tuple[int, int]]:
         last = "ffmpeg failed"
-        for cmd in build_commands(clip, out, encoder, s.model_copy(update={"quality": q}), info, False, tune):
+        for cmd in build_commands(clip, out, encoder, s.model_copy(update={"quality": q}), info, False, tune, vf):
             try:
                 r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
                                    timeout=1800, creationflags=NO_WINDOW)
@@ -695,7 +720,13 @@ def clip_test_here(jid: int, src: str, info: dict, encoder: str, s: config.Setti
     work = cliptest.workdir_for(config.CACHE_DIR, jid)
     try:
 
-        r = cliptest.run(FFMPEG, src, info, work, s.quality, s.quality_min, encode, None, search=searchable,
+        def reference(clip: str, out: str) -> bool:
+            r = subprocess.run(telecine.reference_command(FFMPEG, clip, out, vf or ""), stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=1800, creationflags=NO_WINDOW)
+            return r.returncode == 0
+
+        r = cliptest.run(FFMPEG, src, info, work, s.quality, s.quality_min, encode, reference if vf else None,
+                         search=searchable,
                          note=lambda text: event(jid, text), check=check,
                          pictures=review.picture_path(jid, 0).replace("-s0.jpg", "-s{n}.jpg"))
     except cliptest.ClipTestError as e:
@@ -814,6 +845,8 @@ def finalize(job: dict[str, Any], src: str, info: dict, produced: str, s: config
         # removing the combing isn't counted as damage.
         deint = int(job.get("deinterlaced") or 0)
         ref_filter = quality.DEINTERLACE if deint and deint * 50 >= max(1, int(job.get("frames") or 0)) else ""
+        if job.get("picture_filter"):  # detelecined or deinterlaced with ffmpeg: compare with the same
+            ref_filter = job["picture_filter"]
         if ref_filter:
             event(jid, "The encode was deinterlaced, so the original is deinterlaced the same way for the comparison")
 
