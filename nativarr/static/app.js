@@ -557,12 +557,26 @@ async function showDetail(id) {
     return bits.map(esc).join("<br>");
   }).join("<br>");
   const ch = (n) => ({ 1: "mono", 2: "stereo", 6: "5.1", 8: "7.1" }[n] || `${n} channels`);
-  const au = (p.audio || []).map((x) => `${esc(x.language)}: ${esc(x.profile && x.profile !== "LC" ? x.profile : codecName(x.codec))} ${ch(x.channels)}${x.default ? " (default)" : ""}`).join("<br>") || "None";
-  const su = (p.subtitles || []).map((x) => `${esc(x.language)}: ${esc(codecName(x.codec))}${x.forced ? " (forced)" : ""}`).join("<br>") || "None";
-  $("#detail-body").innerHTML = `<div class="detail-head"><div class="poster big">${posterImg(f.id)}</div><h3 style="word-break:break-word">${esc(f.path.split("/").pop())}</h3></div>
+  const audioLine = (x) => `${esc(x.language)}: ${esc(x.profile && x.profile !== "LC" ? x.profile : codecName(x.codec))} ${ch(x.channels)}${x.default ? " (default)" : ""}${x.title ? ` <span class="muted">${esc(x.title)}</span>` : ""}`;
+  const audios = p.audio || [], subs = p.subtitles || [];
+  // Long track lists (some Blu-ray rips carry 13 audio and 40 subtitle tracks) are compacted, with Show all.
+  const AUDIO_SHOWN = 6;
+  const audioHtml = audios.length ? audios.map((x, i) => `<div class="line${i >= AUDIO_SHOWN ? " extra hidden" : ""}">${audioLine(x)}</div>`).join("")
+    + (audios.length > AUDIO_SHOWN ? `<a href="#" class="more" data-more="audio">Show all ${audios.length} audio tracks</a>` : "") : `<span class="muted">None</span>`;
+  const byLang = {};
+  subs.forEach((x) => { const k = x.language || "und"; (byLang[k] = byLang[k] || []).push(x); });
+  const codecs = [...new Set(subs.map((x) => codecName(x.codec)))];
+  const subChips = Object.entries(byLang).map(([lang, xs]) => `<span class="chip">${esc(lang)}${xs.length > 1 ? " ×" + xs.length : ""}${xs.some((x) => x.forced) ? " (forced)" : ""}${codecs.length > 1 ? " · " + esc([...new Set(xs.map((x) => codecName(x.codec)))].join("/")) : ""}</span>`).join("");
+  const subsHtml = !subs.length ? `<span class="muted">None</span>` : subs.length <= 4
+    ? subs.map((x) => `<div class="line">${esc(x.language)}: ${esc(codecName(x.codec))}${x.forced ? " (forced)" : ""}</div>`).join("")
+    : `<div class="chips">${subChips}</div><div class="muted small-text">${subs.length} tracks${codecs.length === 1 ? ", all " + esc(codecs[0]) : ""} · <a href="#" class="more" data-more="subs">Show all</a></div>
+       <div class="subs-all hidden">${subs.map((x) => `<div class="line">${esc(x.language)}: ${esc(codecName(x.codec))}${x.forced ? " (forced)" : ""}${x.title ? ` <span class="muted">${esc(x.title)}</span>` : ""}</div>`).join("")}</div>`;
+  $("#detail-body").innerHTML = `<div class="d-grid"><div class="d-main"><div class="detail-head"><div class="poster big">${posterImg(f.id)}</div><h3 style="word-break:break-word">${esc(f.path.split("/").pop())}</h3></div>
     <div class="kv"><div>Folder</div><div>${esc(f.path.split("/").slice(0, -1).join("/"))}</div>
     <div>Size</div><div>${gb(f.size)}${p.duration ? " · " + Math.round(p.duration / 60) + " min" : ""}${p.bitrate ? " · " + (p.bitrate / 1e6).toFixed(1) + " Mbps" : ""}</div>
-    ${f.probe ? `<div>Container</div><div>${esc(containerName(p.container))}</div><div>Video</div><div>${v}</div><div>Audio</div><div>${au}</div><div>Subtitles</div><div>${su}</div>` : ""}</div>
+    ${f.probe ? `<div>Container</div><div>${esc(containerName(p.container))}</div><div>Video</div><div>${v}</div>` : ""}</div>
+    ${f.probe ? `<div class="tracks"><h5>Audio (${audios.length})</h5>${audioHtml}<h5>Subtitles (${subs.length})</h5>${subsHtml}</div>` : ""}</div>
+    <div class="d-side">
     ${a.needs && a.needs.kind !== "none" ? `<div class="need-box"><span class="nchip ${a.needs.kind}">${esc(a.needs.label)}</span> ${esc(a.needs.detail)}</div>` : ""}
     ${f.picture ? `<div class="need-box picture-box"><b>Picture:</b> ${esc(f.picture.label)} <span class="muted">(${esc(f.picture.why)}${f.picture.three_d ? "; " + esc(f.picture.why_3d) : ""})</span>
       <label class="inline">Set it by hand <select id="d-content"><option value="auto">Auto</option><option value="animation_classic">Classic animation (grainy)</option><option value="animation_digital">Digital animation</option><option value="live">Live action</option></select></label></div>` : ""}
@@ -570,7 +584,14 @@ async function showDetail(id) {
     ${f.probe_error ? `<div class="error-box"><b>Couldn't read this file:</b> ${esc(f.error_explained)}<div class="muted" style="font-size:12px;margin-top:4px">ffmpeg said: ${esc(f.probe_error)}</div><div class="muted" style="font-size:12px;margin-top:4px">Fix it by replacing the file (for example, download it again), or ignore or delete it below.</div></div>` : ""}
     ${f.ignored ? `<p class="muted">This file is <b>ignored</b>: it's left out of reports, counts, conversions and scans.</p>` : ""}
     ${p.deep ? deepHtml(p.deep) : ""}
-    <div class="row">${a.fix ? `<button class="primary" id="d-fix" title="${a.fix.action === "relabel" ? "Rewrites the level in the video headers. Nothing is re-encoded." : "Re-encodes the video to plain HEVC the device can decode. Kept even if it isn't smaller."}">${esc(a.fix.label)}</button>` : ""}${f.savings ? `<button class="${a.fix ? "" : "primary"}" id="d-queue">Convert to HEVC</button>` : ""}<button id="d-recheck">Re-check this file</button>${plexOn ? `<button id="d-plex" title="Plex decides direct play from what it stored about the file. Use this after a file was fixed or replaced.">Make Plex re-read this file</button>` : ""}<button id="d-ignore">${f.ignored ? "Stop ignoring" : "Ignore"}</button><button id="d-delete" class="danger">Delete file</button>${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-repair" title="Rebuilds the video's stream headers without re-encoding. Fast and lossless.">Repair</button>` : ""}${f.test_clips ? `<button id="d-clips-del" title="Remove the Nativarr Test Clips folder for this library">Delete test clips (${f.test_clips})</button>` : ""}${f.probe ? `<button id="d-clip" title="Copies the first 10 minutes with rebuilt headers and simple audio, so you can test it on your TV">Make test clip</button>` : ""}${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-deep">${p.deep ? "Run deep check again" : "Deep check"}</button>` : ""}</div>`;
+    </div></div>
+    <div class="d-actions"><div class="row">${a.fix ? `<button class="primary" id="d-fix" title="${a.fix.action === "relabel" ? "Rewrites the level in the video headers. Nothing is re-encoded." : "Re-encodes the video to plain HEVC the device can decode. Kept even if it isn't smaller."}">${esc(a.fix.label)}</button>` : ""}${f.savings ? `<button class="${a.fix ? "" : "primary"}" id="d-queue">Convert to HEVC</button>` : ""}<button id="d-recheck">Re-check this file</button>${plexOn ? `<button id="d-plex" title="Plex decides direct play from what it stored about the file. Use this after a file was fixed or replaced.">Make Plex re-read this file</button>` : ""}<button id="d-ignore">${f.ignored ? "Stop ignoring" : "Ignore"}</button><button id="d-delete" class="danger">Delete file</button>${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-repair" title="Rebuilds the video's stream headers without re-encoding. Fast and lossless.">Repair</button>` : ""}${f.test_clips ? `<button id="d-clips-del" title="Remove the Nativarr Test Clips folder for this library">Delete test clips (${f.test_clips})</button>` : ""}${f.probe ? `<button id="d-clip" title="Copies the first 10 minutes with rebuilt headers and simple audio, so you can test it on your TV">Make test clip</button>` : ""}${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-deep">${p.deep ? "Run deep check again" : "Deep check"}</button>` : ""}</div></div>`;
+  $$("#detail-body [data-more]").forEach((m) => m.addEventListener("click", (e) => {
+    e.preventDefault();
+    if (m.dataset.more === "audio") $$("#detail-body .tracks .extra").forEach((x) => x.classList.remove("hidden"));
+    else { $("#detail-body .subs-all").classList.remove("hidden"); $("#detail-body .tracks .chips").classList.add("hidden"); }
+    m.remove();
+  }));
   if ($("#d-content")) {
     $("#d-content").value = f.content || "auto";
     $("#d-content").addEventListener("change", () => run(async () => {

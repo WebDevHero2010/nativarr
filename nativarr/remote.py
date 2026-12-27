@@ -423,7 +423,7 @@ def too_big(wid: str, job_id: int, new_size: int) -> dict[str, Any]:
     result: dict[str, Any] = {}
 
     def finish(status: str, message: str = "", size: int | None = None):
-        converter.event(job_id, f"{w_name} finished, but so it wasn't sent: {message}")
+        converter.event(job_id, f"{w_name} finished encoding, but the result wasn't sent to the NAS: {message}")
         db.execute("UPDATE jobs SET status=?, message=?, new_size=?, finished_at=?, progress=0, lease_until=NULL "
                    "WHERE id=?", (status, message, size, db.now(), job_id))
         result.update(status=status, message=message)

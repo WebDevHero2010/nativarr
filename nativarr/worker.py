@@ -348,7 +348,7 @@ class Worker:
             if fix:
                 known = (info.get("video") or [{}])[0].get("bitrate")
                 with self._heartbeat(jid, 0, "Measuring the original's video bitrate", encoder):
-                    measured = known or probe.measure_video_bitrate(src)
+                    measured = known or probe.measure_video_bitrate(src, info)
                 if measured:
                     info = {**info, "video": [{**(info.get("video") or [{}])[0], "bitrate": measured},
                                               *(info.get("video") or [])[1:]]}

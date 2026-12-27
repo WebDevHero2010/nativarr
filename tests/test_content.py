@@ -148,8 +148,11 @@ def test_worker_hours():
     assert converter.in_window(custom, night, worker=True) and not converter.in_window(custom, noon, worker=True)
     assert not converter.in_window(custom, night)                  # the NAS keeps its own hours
     converter.state["paused"] = False
-    assert "worker hours (22:00–06:00)" in converter._blocked(custom.model_copy(update={"pause_when_streaming": False}),
-                                                              None, worker=True)
+    # _blocked looks at the real clock, so use hours that never include now (2-3 hours ahead).
+    start, end = (datetime.now().hour + 2) % 24, (datetime.now().hour + 3) % 24
+    later = custom.model_copy(update={"pause_when_streaming": False, "worker_schedule_start": f"{start:02d}:00",
+                                      "worker_schedule_end": f"{end:02d}:00"})
+    assert f"worker hours ({start:02d}:00–{end:02d}:00)" in converter._blocked(later, None, worker=True)
 
 
 def test_backups_are_instant_and_cleaned_up(env):
@@ -276,3 +279,31 @@ def test_nas_playback_fix_measures_the_real_video_bitrate(env):
     ev = " | ".join(e["text"] for e in db.rows("SELECT text FROM job_events WHERE job_id=?", (j["id"],)))
     assert "Measured the original video's bitrate" in ev, ev
     assert os.path.getsize(src) <= old * 1.15
+
+
+@pytest.mark.skipif(not HAS_FFMPEG, reason="ffmpeg not installed")
+def test_measured_bitrate_isnt_fooled_by_a_busy_opening(tmp_path):
+    """Beyblade: the first two minutes (the opening song) measured 1.31 Mbps in a file averaging 0.91 Mbps."""
+    from nativarr import converter, probe
+    busy, calm, both = tmp_path / "busy.mkv", tmp_path / "calm.mkv", tmp_path / "episode.mkv"
+    ff = converter.FFMPEG
+    subprocess.run([ff, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=30", "-vf",
+                    "noise=alls=40:allf=t", "-c:v", "libx264", "-b:v", "3M", "-maxrate", "3M", "-bufsize", "1M",
+                    str(busy)], check=True)
+    subprocess.run([ff, "-v", "error", "-f", "lavfi", "-i", "smptebars=size=640x360:rate=24:duration=200",
+                    "-c:v", "libx264", "-b:v", "300k", str(calm)], check=True)
+    (tmp_path / "list.txt").write_text(f"file '{busy}'\nfile '{calm}'\n")
+    subprocess.run([ff, "-v", "error", "-f", "concat", "-safe", "0", "-i", str(tmp_path / "list.txt"), "-c", "copy",
+                    str(both)], check=True)
+    info = probe.probe(str(both))
+    real = os.path.getsize(both) * 8 / info["duration"]
+    m = probe.measure_video_bitrate(str(both), info)
+    assert m <= real and m > real * 0.8, (m, real)         # the whole episode, not its opening
+    first_two_minutes = probe._packet_stats(str(both), "%+120")   # what 0.9.2 measured
+    assert first_two_minutes[0] * 8 / first_two_minutes[1] > real * 1.3   # ...which the opening skewed
+    probe.WHOLE_FILE_MEASURE, keep = 0, probe.WHOLE_FILE_MEASURE   # a big file: sampled across it, still capped
+    try:
+        m2 = probe.measure_video_bitrate(str(both), info)
+    finally:
+        probe.WHOLE_FILE_MEASURE = keep
+    assert m2 <= real, (m2, real)

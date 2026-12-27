@@ -124,16 +124,17 @@ def level_number(codec: str | None, raw: Any) -> float | None:
     return None
 
 
-def measure_video_bitrate(path: str, seconds: float = 120.0) -> int | None:
-    """The video track's real bitrate (bits/s) from its packet sizes over the first couple of minutes, for files
-    that don't record it (common in MKV). Reads from the start, so it doesn't depend on seeking."""
-    cmd = [FFPROBE, "-v", "error", "-select_streams", "v:0", "-read_intervals", f"%+{seconds:g}",
-           "-show_entries", "packet=size,pts_time", "-of", "csv=p=0", path]
+def _packet_stats(path: str, interval: str | None) -> tuple[int, float]:
+    """(bytes, seconds) of the video packets in an interval (ffprobe -read_intervals syntax), or the whole file."""
+    cmd = [FFPROBE, "-v", "error", "-select_streams", "v:0"]
+    if interval:
+        cmd += ["-read_intervals", interval]
+    cmd += ["-show_entries", "packet=size,pts_time", "-of", "csv=p=0", path]
     try:
-        out = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=300,
+        out = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=900,
                              creationflags=NO_WINDOW).stdout
     except (OSError, subprocess.TimeoutExpired):
-        return None
+        return 0, 0.0
     total, times = 0, []
     for line in out.splitlines():
         parts = line.strip().split(",")
@@ -146,10 +147,37 @@ def measure_video_bitrate(path: str, seconds: float = 120.0) -> int | None:
         times.append(t)
         total += size
     if len(times) < 10:
-        return None
+        return 0, 0.0
     span = max(times) - min(times)
     span += span / max(1, len(times) - 1)  # include the last frame's own duration
-    return int(total * 8 / span) if span > 0 else None
+    return total, span
+
+
+WHOLE_FILE_MEASURE = 4 * 1024**3  # up to this size, every packet is counted; larger files are sampled
+
+
+def measure_video_bitrate(path: str, info: dict[str, Any] | None = None) -> int | None:
+    """The video track's real bitrate (bits/s) from its packet sizes, for files that don't record it (common in
+    MKV). Smaller files: every packet. Larger ones: five 20-second stretches spread over the file, not just
+    the start (an anime opening is the costliest part of an episode: Beyblade measured 1.31 Mbps from its first
+    two minutes in a file averaging 0.91 Mbps). Never more than the whole file's own average."""
+    info = info or {}
+    size = int(info.get("size") or 0) or (os.path.getsize(path) if os.path.exists(path) else 0)
+    duration = float(info.get("duration") or 0)
+    if size and size <= WHOLE_FILE_MEASURE or not duration:
+        total, span = _packet_stats(path, None)
+    else:
+        total, span = 0, 0.0
+        for f in (0.1, 0.3, 0.5, 0.7, 0.9):
+            b, sp = _packet_stats(path, f"{duration * f:.1f}%+20")
+            total, span = total + b, span + sp
+    if not span:
+        return None
+    bps = total * 8 / span
+    if size and duration:  # the video can't be bigger than the file
+        known_audio = sum(a.get("bitrate") or 0 for a in info.get("audio") or [])
+        bps = min(bps, max(size * 8 / duration - known_audio, size * 8 / duration * 0.5) * 0.99)
+    return int(bps)
 
 
 def chroma(pix_fmt: str | None) -> str:
