@@ -240,14 +240,14 @@ def test_fix_bitrate_follows_the_source():
     def info(codec, mbps, w=1920, h=1080):
         return {"duration": 1260, "video": [{"codec": codec, "bitrate": int(mbps * 1e6), "width": w, "height": h,
                                              "fps": 29.97}], "audio": []}
-    # Lean 1080p sources: the picture floor asks for more, so they get the most a fix may grow (12%).
-    assert converter.fix_bitrate(info("av1", 0.9)) == int(0.9e6 * 1.12)             # Beyblade
-    assert converter.fix_bitrate(info("h264", 1.2)) == int(1.2e6 * 1.12)            # Assassination Classroom (Hi10P)
-    assert converter.fix_bitrate(info("av1", 8)) == int(8e6 * 1.1)                  # AV1 needs a bit more as HEVC
+    # Never above the original: the 15% a fix may grow is left for the encoder's overshoot.
+    assert converter.fix_bitrate(info("av1", 0.9)) == 900_000                       # Beyblade (the floor wants more)
+    assert converter.fix_bitrate(info("h264", 1.2)) == 1_200_000                    # Assassination Classroom (Hi10P)
+    assert converter.fix_bitrate(info("av1", 8)) == 8_000_000
     assert converter.fix_bitrate(info("h264", 8)) == int(8e6 * 0.85)                # H.264 needs less
     assert converter.fix_bitrate(info("hevc", 10)) == 10_000_000
     low = converter.fix_bitrate(info("av1", 0.2))
-    assert low == int(0.2e6 * 1.12)               # the picture floor would want more, but a fix may only grow 12%
+    assert low == 200_000                         # the picture floor would want more, but not above the original
     assert converter.fix_bitrate({"video": [{"codec": "av1"}], "audio": []}) is None
     b = converter.size_budget(info("av1", 0.9), fix=True)                           # the NAS's own path agrees
     assert b["target"] == converter.fix_bitrate(info("av1", 0.9))

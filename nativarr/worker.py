@@ -406,16 +406,35 @@ class Worker:
                 return self._fail(jid, err or "ffmpeg failed")
 
             old = os.path.getsize(src)
-            if send_video:  # estimate the finished size: new video + the original's other tracks
-                v = (info.get("video") or [{}])[0]
-                old_video = int((v.get("bitrate") or 0) * float(info.get("duration") or 0) / 8)
-                new = os.path.getsize(video_only) + (old - old_video if old_video else 0)
-                if not old_video:
-                    new = 0  # can't tell; the NAS decides
-            else:
-                new = os.path.getsize(tmp)
+            duration = float(info.get("duration") or 0)
+            v = (info.get("video") or [{}])[0]
+            old_video = int((v.get("bitrate") or 0) * duration / 8)
             limit = (old * float(job.get("max_growth", 1.15)) if fix
                      else old * (1 - float(job.get("min_savings_percent", 20)) / 100))
+
+            def finished_size() -> int:
+                if send_video:  # estimate the finished size: new video + the original's other tracks
+                    return os.path.getsize(video_only) + (old - old_video) if old_video else 0  # 0: the NAS decides
+                return os.path.getsize(tmp)
+            new = finished_size()
+            if new > limit and fix and bitrate and use_hb and old_video and duration and video_only.exists():
+                # Hardware encoders miss a bitrate target by 10% or more (Beyblade: asked 0.93 Mbps, got 1.04).
+                # Try once more, scaled by how far it overshot, aiming a little inside the limit.
+                got = os.path.getsize(video_only) * 8 / duration
+                allowed = (limit - (old - old_video)) * 8 / duration
+                retry = int(allowed * 0.95 * bitrate / got)
+                if retry >= 100_000:
+                    self._note(jid, f"The fix came out {new / old * 100 - 100:.0f}% larger (the encoder made "
+                                    f"{got / 1e6:.2f} Mbps of the {bitrate / 1e6:.2f} asked for), so trying once more "
+                                    f"at {retry / 1e6:.2f} Mbps")
+                    ok, used, deint = self._with_handbrake(src, video_only, tmp, jid, encoder, settings, info,
+                                                           remux_here=not send_video, tune=job.get("tune"),
+                                                           stereo_mode=job.get("stereo_mode"), bitrate=retry,
+                                                           decomb=decomb)
+                    if not ok:
+                        return self._fail(jid, "HandBrake failed on the second, lower-bitrate try")
+                    bitrate = retry
+                    new = finished_size()
             if new > limit:
                 result = self._retry(lambda: self.server.call("too-big", job_id=jid, new_size=new))
                 self._set("idle", f"{name}: {result.get('message', 'kept the original')}", progress=None)
