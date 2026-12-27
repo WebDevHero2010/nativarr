@@ -890,7 +890,8 @@ def worker_progress(request: Request, data: dict = Body(...)):
 def worker_complete(request: Request, data: dict = Body(...)):
     return _worker_call(request, remote.complete, str(data.get("worker_id", "")), int(data.get("job_id", 0)),
                         data.get("encoder"), int(data.get("deinterlaced") or 0), int(data.get("frames") or 0),
-                        bool(data.get("video_only")), bool(data.get("clip_checked")), data.get("clip_summary"))
+                        bool(data.get("video_only")), bool(data.get("clip_checked")), data.get("clip_summary"),
+                        data.get("picture_filter"))
 
 
 @app.post("/api/worker/clips")

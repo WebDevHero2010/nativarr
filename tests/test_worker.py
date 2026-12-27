@@ -539,3 +539,32 @@ def test_worker_checks_its_own_free_space(setup, monkeypatch):
     w.run_job(job)
     j = db.one("SELECT * FROM jobs WHERE id=?", (job["id"],))
     assert j["status"] == "failed" and "Not enough free space on this computer" in j["message"], j
+
+
+@pytest.mark.skipif(not __import__("nativarr.handbrake", fromlist=["find"]).find(), reason="HandBrakeCLI not installed")
+def test_worker_restores_film_frames_with_ffmpeg_not_handbrake(setup):
+    """Telecined NTSC DVD on a HandBrake worker: ffmpeg's field matching instead of HandBrake (which dropped
+    and wove frames in testing), clip-tested against clips detelecined the same way."""
+    import sys
+    sys.path.insert(0, os.path.dirname(__file__))
+    from test_telecine import dvd, frames
+    from nativarr import config, converter, db, handbrake, probe, scanner
+    src = setup["movies"] / "Snoopy (1982)" / "Snoopy (1982).mkv"
+    dvd(src, True, seconds=40)
+    config.save(config.load().model_copy(update={"quality_check": "keep", "quality_min": 80}))
+    db.execute("DELETE FROM files")
+    scanner.run_scan()
+    converter.enqueue([db.one("SELECT id FROM files WHERE path LIKE '%Snoopy%'")["id"]])
+    w = setup["worker"]
+    w.hb = handbrake.find()
+    job = _claim(w)
+    w.run_job(job)
+    j = _settled()
+    assert j["status"] == "done", j
+    assert not (db.one("SELECT encoder FROM jobs WHERE id=?", (job["id"],))["encoder"] or "").startswith("HandBrake")
+    text = " | ".join(e["text"] for e in setup["client"].get(f"/api/jobs/{job['id']}/events").json())
+    assert "Telecined film: 40%" in text and "Encoding with ffmpeg on this computer's GPU" in text, text
+    assert "Clips passed at quality" in text, text
+    v = probe.probe(str(src))["video"][0]
+    assert v["codec"] == "hevc" and abs(v["fps"] - 23.976) < 0.01, v
+    assert abs(frames(src) - 40 * 24000 / 1001) <= 3

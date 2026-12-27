@@ -16,7 +16,7 @@ import threading
 import time
 from typing import Any
 
-from . import __version__, config, content, converter, db, probe
+from . import __version__, config, content, converter, db, probe, telecine
 
 log = logging.getLogger("nativarr.remote")
 
@@ -330,7 +330,7 @@ def progress(wid: str, job_id: int, pct: float | None, message: str | None, enco
 
 def complete(wid: str, job_id: int, encoder: str | None = None, deinterlaced: int = 0,
              frames: int = 0, video_only: bool = False, clip_checked: bool = False,
-             clip_summary: str | None = None) -> dict[str, Any]:
+             clip_summary: str | None = None, picture_filter: str | None = None) -> dict[str, Any]:
     """The worker has written its result next to the original. The NAS checks it and swaps it in, in the
     background: the quality check on a long movie can take many minutes on a NAS, and the worker shouldn't
     sit waiting (and look gone) meanwhile. While the NAS checks, the job has no lease, so it isn't taken
@@ -358,7 +358,9 @@ def complete(wid: str, job_id: int, encoder: str | None = None, deinterlaced: in
         if clip_checked:
             db.execute("UPDATE jobs SET clip_checked=1, quality=? WHERE id=?", ((clip_summary or "")[:500], job_id))
         job = {**dict(job), "deinterlaced": int(deinterlaced or 0), "frames": int(frames or 0),
-               "video_only": bool(video_only), "clip_checked": bool(clip_checked)}
+               "video_only": bool(video_only), "clip_checked": bool(clip_checked),
+               "picture_filter": picture_filter if picture_filter in (None, telecine.FFMPEG_DETELECINE,
+                                                                      telecine.FFMPEG_DEINTERLACE) else None}
         threading.Thread(target=_finish_remote, args=(job, w, wid, produced), daemon=True,
                          name=f"check-{job_id}").start()
     return {"status": "checking", "message": "Sent back; the NAS is checking it before it replaces the original"}
