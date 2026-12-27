@@ -102,3 +102,18 @@ def test_nas_deinterlaces_real_video_at_its_own_rate(env):
     import re
     m = list(re.finditer(r"Multi frame detection: TFF:\s*(\d+)\s*BFF:\s*(\d+)\s*Progressive:\s*(\d+)", out))[-1]
     assert int(m.group(3)) > 3 * (int(m.group(1)) + int(m.group(2))), m.group(0)
+
+
+def test_a_chatty_program_cant_stall_the_checks():
+    """Charlie Brown on Windows: the old DVD's decoder warnings filled the unread pipe, and ffmpeg waited
+    for someone to read it while Nativarr waited for ffmpeg. Messages are now read as they come."""
+    import sys
+    import time
+    from nativarr import cliptest
+    flood = "import sys\nfor i in range(100000): sys.stderr.write('[mpeg2video] ac-tex damaged at 12 34 ' + str(i) + '\\n')\n" \
+            "sys.stderr.write('Repeated Fields: Neither: 3 Top: 1 Bottom: 1\\n')"
+    t0 = time.time()
+    code, err = cliptest._run([sys.executable, "-c", flood], 60, lambda: None)
+    assert code == 0 and time.time() - t0 < 30
+    assert err.rstrip().endswith("Repeated Fields: Neither: 3 Top: 1 Bottom: 1")   # the summary at the end is kept
+    assert len(err) < 100_000                                                         # only the tail is held

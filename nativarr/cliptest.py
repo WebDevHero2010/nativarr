@@ -56,21 +56,35 @@ class _TimedOut(Exception):
 
 
 def _run(cmd: list[str], limit: float, check: Callable[[], None]) -> tuple[int, str]:
-    """Run ffmpeg, calling check() every second (it may raise to stop). Raises _TimedOut past the limit."""
+    """Run ffmpeg, calling check() every second (it may raise to stop). Raises _TimedOut past the limit.
+    Its messages are read as they come: a pipe nobody reads fills up (on Windows after a few kilobytes,
+    e.g. an old DVD's stream of decoder warnings) and then ffmpeg waits forever. Only the last lines are kept."""
+    import collections
+    import threading
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                             text=True, errors="replace", creationflags=NO_WINDOW)
+    tail: collections.deque[str] = collections.deque(maxlen=400)
+
+    def drain() -> None:
+        assert proc.stderr is not None
+        for line in proc.stderr:
+            tail.append(line)
+    reader = threading.Thread(target=drain, daemon=True, name="ffmpeg-stderr")
+    reader.start()
     t0 = time.time()
     try:
         while proc.poll() is None:
             check()
             if time.time() - t0 > limit:
                 raise _TimedOut()
-            time.sleep(1)
+            time.sleep(0.2 if time.time() - t0 < 2 else 1)
     except BaseException:
         proc.kill()
         proc.wait()
+        reader.join(timeout=5)
         raise
-    return proc.returncode, proc.stderr.read() if proc.stderr else ""
+    reader.join(timeout=10)
+    return proc.returncode, "".join(tail)
 
 
 def cut(ffmpeg: str, src: str, start: float, length: float, out: str, limit: float = QUICK_CUT,

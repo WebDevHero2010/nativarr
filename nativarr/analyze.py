@@ -87,7 +87,12 @@ def analyze(info: dict[str, Any], profile: dict[str, Any], settings: Any = None)
             issues.append(_issue(TRANSCODE, "video", f"{c} color isn't supported by the hardware decoder",
                                  "Re-encode to 4:2:0"))
         if v.get("interlaced"):
-            issues.append(_issue(INFO, "video", "Interlaced video", "Plays, but may look combed; deinterlace when converting"))
+            ntsc = abs(float(v.get("fps") or 0) - 29.97) < 0.05
+            issues.append(_issue(INFO, "video", "Interlaced video",
+                                 "Plays, but may look combed. Converting fixes it: Nativarr checks the fields first, "
+                                 "restores the original 23.976 film frames if it's telecined film (NTSC DVDs of movies "
+                                 "and cartoons), and deinterlaces otherwise" if ntsc else
+                                 "Plays, but may look combed. Converting deinterlaces it"))
         if v.get("width", 0) > vp.get("max_width", 99999) or v.get("height", 0) > vp.get("max_height", 99999):
             issues.append(_issue(TRANSCODE, "video", f"Resolution {v['width']}x{v['height']} is above what the device supports",
                                  "Downscale to 4K"))
