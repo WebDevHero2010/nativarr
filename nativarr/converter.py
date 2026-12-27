@@ -273,7 +273,7 @@ def repair_commands(src: str, dst: str, info: dict, level: float | None = None) 
 JOB_KINDS = {"convert": "convert to HEVC", "repair": "repair (no re-encode)", "fix": "re-encode for direct play"}
 
 
-def enqueue(file_ids: list[int], kind: str = "convert", origin: str | None = None) -> int:
+def enqueue(file_ids: list[int], kind: str = "convert", origin: str | None = None, force: bool = False) -> int:
     """kind: convert (shrink to HEVC), repair (rebuild headers), or fix (whatever makes the file direct play:
     a lossless level fix, a convert, or a re-encode that needn't be smaller)."""
     added = 0
@@ -297,9 +297,11 @@ def enqueue(file_ids: list[int], kind: str = "convert", origin: str | None = Non
                 continue
         if db.one("SELECT id FROM jobs WHERE file_id=? AND status IN ('queued','running')", (fid,)):
             continue
-        new_id = db.execute("INSERT INTO jobs (file_id, path, status, old_size, created_at, kind, origin) "
-                            "VALUES (?,?, 'queued', ?, ?, ?, ?)", (fid, f["path"], f["size"], db.now(), kind, origin))
-        event(new_id, f"Queued: {JOB_KINDS.get(kind, kind)}" + (" (automatically, as a new file)" if origin == "auto" else ""))
+        new_id = db.execute("INSERT INTO jobs (file_id, path, status, old_size, created_at, kind, origin, force) "
+                            "VALUES (?,?, 'queued', ?, ?, ?, ?, ?)",
+                            (fid, f["path"], f["size"], db.now(), kind, origin, 1 if force else 0))
+        event(new_id, f"Queued: {JOB_KINDS.get(kind, kind)}" + (" (automatically, as a new file)" if origin == "auto" else "")
+              + (", without the picture check (Convert anyway)" if force else ""))
         added += 1
     _wake.set()
     return added
@@ -556,8 +558,22 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
     db.execute("UPDATE jobs SET encoder=? WHERE id=?", (encoder, jid))
     event(jid, f"Started on the NAS with {ENCODER_NAMES.get(encoder, encoder)}"
                + (f", level relabel to {level:g}" if level else ""))
-    t0 = time.time()
     config.CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    if not repair and not fix and s.quality_check != "off" and not job.get("force"):
+        try:
+            clip = clip_test_here(jid, src, info, encoder, s)
+        except _Stopped:
+            return finish("cancelled")
+        if clip:
+            if not clip["passed"] and s.quality_check == "keep":
+                db.execute("UPDATE files SET no_convert=1, savings=0 WHERE id=?", (job["file_id"],))
+                db.execute("UPDATE jobs SET quality=? WHERE id=?", (clip["summary"][:500], jid))
+                scanner.reanalyze_all()
+                return finish("skipped", clip_failed_message(clip["summary"]))
+            s = s.model_copy(update={"quality": clip["quality"]})
+            job = {**job, "clip_checked": True}
+            db.execute("UPDATE jobs SET clip_checked=1, quality=? WHERE id=?", (clip["summary"][:500], jid))
+    t0 = time.time()
     ext = os.path.splitext(src)[1].lower() if repair and os.path.splitext(src)[1].lower() in KEEP_EXTS else output_ext(src)
     tmp = str(config.CACHE_DIR / f"job-{jid}{ext}")
     err = "ffmpeg failed"
@@ -591,6 +607,125 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
     finalize({**job, "relabel": level}, src, info, tmp, s, repair, finish)
 
 
+class _Stopped(Exception):
+    pass
+
+
+def clip_failed_message(summary: str) -> str:
+    return (f"{summary}, so the original was kept and the full encode wasn't run. "
+            "If the original looks no better to you, use Convert anyway.")
+
+
+def clip_test_here(jid: int, src: str, info: dict, encoder: str, s: config.Settings) -> dict | None:
+    """The clip test on the NAS, with the NAS's own ffmpeg settings. None if it couldn't run (the whole file
+    is then checked afterwards, as before). Raises _Stopped if the job was cancelled meanwhile."""
+    from . import cliptest
+    # A size target (VBR) doesn't change with the quality number, so then there's only one setting to test.
+    searchable = encoder in ("libx265", "hevc_nvenc") or not size_budget(info)
+
+    def encode(clip: str, out: str, q: int) -> tuple[bool, str, tuple[int, int]]:
+        last = "ffmpeg failed"
+        for cmd in build_commands(clip, out, encoder, s.model_copy(update={"quality": q}), info, False):
+            try:
+                r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
+                                   timeout=1800, creationflags=NO_WINDOW)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                last = str(e)
+                continue
+            if r.returncode == 0 and os.path.exists(out):
+                return True, "", (0, 0)
+            last = ffmpeg_error(r.returncode, r.stderr.splitlines())
+        return False, last, (0, 0)
+
+    def check() -> None:
+        if jid in _cancel:
+            _cancel.discard(jid)
+            raise _Stopped()
+
+    db.execute("UPDATE jobs SET message=? WHERE id=?", ("Testing the settings on short clips", jid))
+    work = cliptest.workdir_for(config.CACHE_DIR, jid)
+    try:
+        r = cliptest.run(FFMPEG, src, info, work, s.quality, s.quality_min, encode, None, search=searchable,
+                         note=lambda text: event(jid, text), check=check)
+    except cliptest.ClipTestError as e:
+        event(jid, f"The clip test couldn't run ({e}); the whole file will be checked afterwards instead", "warning")
+        return None
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    event(jid, r["summary"], "info" if r["passed"] else "warning")
+    event(jid, r["report"], "detail")
+    return r
+
+
+def _finisher(jid: int):
+    def finish(status: str, message: str = "", new_size: int | None = None):
+        if status == "failed":
+            message = (message or "").strip() or "Stopped without an error message; the container log has details"
+        event(jid, f"{status.capitalize()}{': ' + message if message else ''}",
+              "error" if status == "failed" else "info")
+        db.execute("UPDATE jobs SET status=?, message=?, new_size=?, finished_at=?, progress=? WHERE id=?",
+                   (status, message, new_size, db.now(), 100 if status == "done" else 0, jid))
+    return finish
+
+
+def convert_anyway(jid: int) -> int:
+    """Queue the job's file again, converting without the picture check."""
+    j = db.one("SELECT file_id FROM jobs WHERE id=?", (jid,))
+    if not j:
+        return 0
+    db.execute("UPDATE files SET no_convert=0 WHERE id=?", (j["file_id"],))
+    return enqueue([j["file_id"]], "convert", force=True)
+
+
+def _keep_for_review(jid: int, src: str, produced: str) -> str | None:
+    """Move an encode that failed the picture check next to the original, hidden (Nativarr's scans and
+    Plex skip names starting with a dot), so a person can still use it instead of converting again."""
+    dest = os.path.join(os.path.dirname(src), f".nativarr-review-job{jid}{os.path.splitext(produced)[1]}")
+    try:
+        if os.path.dirname(os.path.abspath(produced)) == os.path.dirname(os.path.abspath(src)):
+            os.replace(produced, dest)
+        else:
+            shutil.move(produced, dest)
+    except OSError as e:
+        log.warning("Couldn't keep job %s's encode for review: %s", jid, e)
+        _cleanup(produced)
+        return None
+    db.execute("UPDATE jobs SET review_path=? WHERE id=?", (dest, jid))
+    return dest
+
+
+def use_kept(jid: int) -> None:
+    """Swap in the encode that was kept for review, with the usual checks except the picture comparison."""
+    j = db.one("SELECT * FROM jobs WHERE id=?", (jid,))
+    if not j or not j.get("review_path") or not os.path.exists(j["review_path"]):
+        raise ValueError("The kept file isn't there anymore")
+    f = db.one("SELECT path FROM files WHERE id=?", (j["file_id"],))
+    src = f["path"] if f else j["path"]
+    if not os.path.exists(src):
+        raise ValueError("The original isn't there anymore")
+    info = probe.probe(src)
+    kept = j["review_path"]
+    db.execute("UPDATE jobs SET status='running', message='Using the kept file', review_path=NULL WHERE id=?", (jid,))
+    event(jid, "Using the kept file instead of the original, as asked (the picture check is skipped this time)")
+    s = config.load()
+
+    def go() -> None:
+        try:
+            finalize({**j, "force": True}, src, info, kept, s, False, _finisher(jid), staged=True)
+        except Exception as e:  # never leave it running
+            log.exception("Using the kept file for job %s failed", jid)
+            _finisher(jid)("failed", f"Unexpected error: {e}")
+    threading.Thread(target=go, daemon=True, name=f"use-kept-{jid}").start()
+
+
+def discard_kept(jid: int) -> None:
+    j = db.one("SELECT review_path FROM jobs WHERE id=?", (jid,))
+    if j and j.get("review_path"):
+        _cleanup(j["review_path"])
+        db.execute("UPDATE jobs SET review_path=NULL WHERE id=?", (jid,))
+        event(jid, "Discarded the kept file")
+
+
 def finalize(job: dict[str, Any], src: str, info: dict, produced: str, s: config.Settings, repair: bool,
              finish, staged: bool = False) -> None:
     """Check a finished encode and swap it in for the original. Used for local jobs and for results that a
@@ -612,7 +747,10 @@ def finalize(job: dict[str, Any], src: str, info: dict, produced: str, s: config
         _cleanup(produced)
         return skip_too_big(job, old_size, new_size, s, finish)
 
-    if not repair and s.quality_check != "off":
+    if not repair and s.quality_check != "off" and (job.get("clip_checked") or job.get("force")):
+        event(jid, "The picture was checked on short clips before the encode, so it isn't compared again"
+              if job.get("clip_checked") else "Converted without the picture check, as asked")
+    elif not repair and s.quality_check != "off":
         from . import quality
         db.execute("UPDATE jobs SET message=? WHERE id=?", ("Checking picture quality", jid))
         pictures = config.CONFIG_DIR / "quality"
@@ -634,7 +772,9 @@ def finalize(job: dict[str, Any], src: str, info: dict, produced: str, s: config
                 event(jid, q["report"], "detail")
             db.execute("UPDATE jobs SET quality=? WHERE id=?", (f"{q['label']} ({q['detail']})", jid))
             if s.quality_check == "keep" and not quality.passes(q, s.quality_min):
-                _cleanup(produced)
+                kept = _keep_for_review(jid, src, produced)
+                if kept:
+                    event(jid, "Kept the new file for review: if it looks fine to you, use it anyway")
                 if not fix:
                     db.execute("UPDATE files SET no_convert=1, savings=0 WHERE id=?", (job["file_id"],))
                     scanner.reanalyze_all()

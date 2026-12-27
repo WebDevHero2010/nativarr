@@ -31,6 +31,14 @@ def method(ffmpeg: str) -> str:
     return _method[ffmpeg]
 
 
+def scoring_ffmpeg(ffmpeg: str) -> str:
+    """The ffmpeg to score with: NATIVARR_QUALITY_FFMPEG (the Docker image's VMAF-capable build) when it's there."""
+    extra = os.environ.get("NATIVARR_QUALITY_FFMPEG")
+    if extra and os.path.exists(extra) and method(extra) == "vmaf":
+        return extra
+    return ffmpeg
+
+
 def ssim_floor(vmaf_min: float) -> float:
     """The SSIM that roughly matches a VMAF threshold."""
     best = min(SSIM_FOR_VMAF, key=lambda k: abs(k - vmaf_min))
@@ -238,9 +246,7 @@ def compare(ffmpeg: str, original: str, converted: str, info: dict, picture: str
             ref_filter: str = "", floor: float = 85) -> dict | None:
     """Score the converted file against the original. None if it couldn't be measured.
     Uses NATIVARR_QUALITY_FFMPEG (the Docker image's VMAF-capable build) when it's there."""
-    extra = os.environ.get("NATIVARR_QUALITY_FFMPEG")
-    if extra and os.path.exists(extra) and method(extra) == "vmaf":
-        ffmpeg = extra
+    ffmpeg = scoring_ffmpeg(ffmpeg)
     kind = method(ffmpeg)
     v = (info.get("video") or [{}])[0]
     height, ten_bit = v.get("height") or 0, (v.get("bit_depth") or 8) > 8

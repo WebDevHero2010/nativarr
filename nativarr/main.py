@@ -696,8 +696,32 @@ def cancel_job(jid: int):
     return {"ok": True}
 
 
+@app.post("/api/jobs/{jid}/convert-anyway")
+def convert_anyway(jid: int):
+    """Convert regardless of the picture check (after the clips didn't pass, or the check misjudged a file)."""
+    return {"added": converter.convert_anyway(jid)}
+
+
+@app.post("/api/jobs/{jid}/use-kept")
+def use_kept(jid: int):
+    """Use an encode that was kept for review after failing the picture check."""
+    try:
+        converter.use_kept(jid)
+    except ValueError as e:
+        raise HTTPException(409, str(e)) from e
+    return {"ok": True}
+
+
+@app.post("/api/jobs/{jid}/discard-kept")
+def discard_kept(jid: int):
+    converter.discard_kept(jid)
+    return {"ok": True}
+
+
 @app.delete("/api/jobs/finished")
 def clear_finished():
+    for j in db.rows("SELECT id FROM jobs WHERE review_path IS NOT NULL AND status IN ('done','failed','skipped','cancelled')"):
+        converter.discard_kept(j["id"])  # clearing the list also removes encodes kept for review
     db.execute("DELETE FROM jobs WHERE status IN ('done','failed','skipped','cancelled')")
     db.execute("DELETE FROM job_events WHERE job_id NOT IN (SELECT id FROM jobs)")
     keep = {r["id"] for r in db.rows("SELECT id FROM jobs")}
@@ -758,7 +782,13 @@ def worker_progress(request: Request, data: dict = Body(...)):
 def worker_complete(request: Request, data: dict = Body(...)):
     return _worker_call(request, remote.complete, str(data.get("worker_id", "")), int(data.get("job_id", 0)),
                         data.get("encoder"), int(data.get("deinterlaced") or 0), int(data.get("frames") or 0),
-                        bool(data.get("video_only")))
+                        bool(data.get("video_only")), bool(data.get("clip_checked")), data.get("clip_summary"))
+
+
+@app.post("/api/worker/clip-failed")
+def worker_clip_failed(request: Request, data: dict = Body(...)):
+    return _worker_call(request, remote.clip_failed, str(data.get("worker_id", "")), int(data.get("job_id", 0)),
+                        str(data.get("summary") or ""))
 
 
 @app.post("/api/worker/too-big")

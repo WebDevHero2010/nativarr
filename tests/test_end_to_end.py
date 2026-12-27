@@ -205,17 +205,107 @@ def test_conversion_never_comes_out_bigger(env, tmp_path):
 def test_quality_check_keeps_original_when_quality_drops(env):
     from nativarr import config, converter, db, probe, scanner
     movies, s = setup_library(env, {"Q (2020)/Q (2020).mkv": {"seconds": 3, "size": "640x360"}})
-    config.save(s.model_copy(update={"quality_check": "keep", "quality_min": 99}))  # impossible bar
+    config.save(s.model_copy(update={"quality_check": "keep", "quality_min": 99, "quality": 51}))  # can't pass
     scanner.run_scan()
     f = db.one("SELECT * FROM files")
     converter.enqueue([f["id"]])
     converter.state["encoders_available"] = ["libx265"]
     converter.process(db.one("SELECT * FROM jobs"), config.load())
     job = db.one("SELECT * FROM jobs")
-    assert job["status"] == "skipped" and "quality" in job["message"], job
-    assert job["quality"].startswith(("SSIM", "VMAF"))
+    # Found on the short clips, before the full encode, after trying better quality settings.
+    assert job["status"] == "skipped" and "didn't reach the minimum" in job["message"], job
+    assert "tried 51, 49, 47, 45" in job["message"] and ("SSIM" in job["quality"] or "VMAF" in job["quality"]), job
     assert probe.probe(f["path"])["video"][0]["codec"] == "h264"           # original untouched
     assert not [p for p in os.listdir(os.path.dirname(f["path"])) if p.startswith(".nativarr")]
+    assert not os.listdir(config.CACHE_DIR) or not [p for p in os.listdir(config.CACHE_DIR) if "clips" in p]
+    # Convert anyway: queued again without the picture check, and it goes through.
+    from fastapi.testclient import TestClient
+    from nativarr import main
+    c = TestClient(main.app)
+    assert c.post(f"/api/jobs/{job['id']}/convert-anyway").json() == {"added": 1}
+    again = db.one("SELECT * FROM jobs WHERE status='queued'")
+    assert again["force"] == 1
+    converter.process(again, config.load())
+    done = db.one("SELECT * FROM jobs WHERE id=?", (again["id"],))
+    assert done["status"] == "done", done
+    text = " | ".join(e["text"] for e in c.get(f"/api/jobs/{again['id']}/events").json())
+    assert "without the picture check" in text and "short clips" not in text, text
+    assert probe.probe(done["path"])["video"][0]["codec"] == "hevc"
+
+
+def test_clip_test_raises_quality_until_it_passes(env, monkeypatch):
+    """ab-av1 style: a clip that falls short is tried again at a better setting; the full encode uses it."""
+    from nativarr import cliptest, config, converter, db, scanner
+    movies, s = setup_library(env, {"S (2020)/S (2020).mkv": {"seconds": 3, "size": "640x360"}})
+    config.save(s.model_copy(update={"quality_check": "keep", "quality": 26}))
+    real = cliptest.score
+    def fake(ffmpeg, encoded, reference, info, workdir, name, floor):
+        r = real(ffmpeg, encoded, reference, info, workdir, name, floor)
+        q = int(name.split("-q")[-1])
+        return {**r, "method": "vmaf", "score": 90.0 if q <= 22 else 70.0, "passed": q <= 22}
+    monkeypatch.setattr(cliptest, "score", fake)
+    used = []
+    real_build = converter.build_commands
+    monkeypatch.setattr(converter, "build_commands",
+                        lambda src, dst, enc, st, info, fix=False: used.append(st.quality) or real_build(src, dst, enc, st, info, fix))
+    scanner.run_scan()
+    converter.enqueue([db.one("SELECT id FROM files")["id"]])
+    converter.state["encoders_available"] = ["libx265"]
+    converter.process(db.one("SELECT * FROM jobs"), config.load())
+    job = db.one("SELECT * FROM jobs")
+    assert job["status"] == "done" and job["clip_checked"] == 1, job
+    assert used == [26, 24, 22, 22], used               # clips at 26, 24, 22; then the full file at 22
+    assert job["quality"].startswith("Clips passed at quality 22: VMAF 90.0") and "tried 26, 24, 22" in job["quality"]
+    events = db.rows("SELECT level, text FROM job_events WHERE job_id=?", (job["id"],))
+    assert any(e["level"] == "detail" and e["text"].startswith("Clip test details") for e in events), events
+    assert any("so trying quality 24" in e["text"] for e in events)
+    assert any("checked on short clips before the encode" in e["text"] for e in events)
+
+
+def test_failed_whole_file_check_keeps_the_encode_for_review(env, monkeypatch):
+    """When the whole file is compared (the clip test couldn't run) and fails, the encode is kept, hidden."""
+    from fastapi.testclient import TestClient
+    from nativarr import config, converter, db, main, probe, quality, scanner
+    movies, s = setup_library(env, {"K (2020)/K (2020).mkv": {"seconds": 3, "size": "640x360"},
+                                    "L (2020)/L (2020).mkv": {"seconds": 3, "size": "640x360"}})
+    config.save(s.model_copy(update={"quality_check": "keep"}))
+    monkeypatch.setattr(converter, "clip_test_here", lambda *a: None)
+    monkeypatch.setattr(quality, "compare", lambda *a, **k: {
+        "method": "vmaf", "score": 60.0, "worst": 40.0, "label": "VMAF 60.0", "samples": 3, "each": [40.0],
+        "offsets": [0], "drifts": [0], "picture": None, "detail": "samples 40.0", "report": ""})
+    scanner.run_scan()
+    c = TestClient(main.app)
+    converter.state["encoders_available"] = ["libx265"]
+    jobs = {}
+    for name in ("K", "L"):
+        f = db.one("SELECT * FROM files WHERE path LIKE ?", (f"%/{name} (2020).mkv",))
+        converter.enqueue([f["id"]])
+        converter.process(db.one("SELECT * FROM jobs WHERE status='queued'"), config.load())
+        jobs[name] = (f, db.one("SELECT * FROM jobs WHERE file_id=?", (f["id"],)))
+    for f, j in jobs.values():
+        assert j["status"] == "skipped" and j["review_path"] and os.path.exists(j["review_path"]), j
+        assert os.path.basename(j["review_path"]).startswith(".nativarr-review-job")
+        assert probe.probe(f["path"])["video"][0]["codec"] == "h264"
+    assert db.one("SELECT COUNT(*) AS n FROM files WHERE path LIKE '%nativarr-review%'")["n"] == 0  # hidden from scans
+    scanner.run_scan()
+    assert db.one("SELECT COUNT(*) AS n FROM files WHERE path LIKE '%nativarr-review%'")["n"] == 0
+    # Use it anyway: swapped in (in the background), with the other checks but no picture comparison.
+    f, j = jobs["K"]
+    assert c.post(f"/api/jobs/{j['id']}/use-kept").json() == {"ok": True}
+    import time
+    for _ in range(100):
+        if db.one("SELECT status FROM jobs WHERE id=?", (j["id"],))["status"] != "running":
+            break
+        time.sleep(0.1)
+    k = db.one("SELECT * FROM jobs WHERE id=?", (j["id"],))
+    assert k["status"] == "done" and not k["review_path"], k
+    assert probe.probe(db.one("SELECT path FROM files WHERE id=?", (f["id"],))["path"])["video"][0]["codec"] == "hevc"
+    assert not os.path.exists(j["review_path"])
+    # Discard: the kept file goes, the original stays.
+    f, j = jobs["L"]
+    assert c.post(f"/api/jobs/{j['id']}/discard-kept").json() == {"ok": True}
+    assert not os.path.exists(j["review_path"]) and probe.probe(f["path"])["video"][0]["codec"] == "h264"
+    assert c.post(f"/api/jobs/{j['id']}/use-kept").status_code == 409
 
 
 def test_quality_check_reports_score(env):
