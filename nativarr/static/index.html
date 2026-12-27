@@ -193,11 +193,11 @@
         <p><b>Windows:</b> download <b>Nativarr-Worker-Setup.exe</b> from the <a href="https://github.com/WebDevHero2010/nativarr/releases/latest" target="_blank" rel="noopener">latest release</a> and run it. It installs for your user (no admin needed); running a newer Setup later upgrades it and keeps your settings. If Windows shows “Windows protected your PC”, click <b>More info</b> → <b>Run anyway</b>. That warning appears because the app isn't code-signed.</p>
         <p><b>Linux / Docker:</b> run the same image with <code>NATIVARR_MODE=worker</code>; see the <a href="https://github.com/WebDevHero2010/nativarr#remote-workers" target="_blank" rel="noopener">README</a>.</p>
         <h4>2. Connect it</h4>
-        <div class="kv"><span>Nativarr address</span><code id="w-addr"></code><button class="small" data-copy="w-addr">Copy</button></div>
-        <div class="kv"><span>Worker token</span><code id="w-token" class="secret">••••••••••••</code>
+        <div class="kvrow"><span>Nativarr address</span><code id="w-addr"></code><button class="small" data-copy="w-addr">Copy</button></div>
+        <div class="kvrow"><span>Worker token</span><code id="w-token" class="secret">••••••••••••</code>
           <button class="small" id="w-token-show">Show</button><button class="small" data-copy="w-token">Copy</button>
           <button class="small danger" id="w-token-new" title="Workers using the old token stop until you give them the new one">New token</button></div>
-        <div class="kv"><span>Media folder here</span><code id="w-root"></code><span class="muted">On Windows, set it to the same folder on the network share, for example <code>\\NAS-IP\Plex</code>.</span></div>
+        <div class="kvrow"><span>Media folder here</span><code id="w-root"></code><span class="muted">On Windows, set it to the same folder on the network share, for example <code>\\NAS-IP\Plex</code>.</span></div>
         <p class="muted">Treat the token like a password: anyone with it can send files to Nativarr to check and swap in.</p>
       </div>
       <label class="check" style="margin-top:10px"><input type="checkbox" id="nas-converts"> Keep converting here too while a worker is online (normally the NAS does only repairs then, and leaves conversions to the faster worker)</label>
@@ -411,7 +411,7 @@
   </section>
 </main>
 
-<dialog id="detail"><form method="dialog"><button class="close">✕</button></form><div id="detail-body"></div></dialog>
+<dialog id="detail" class="detail-dialog"><form method="dialog"><button class="close">✕</button></form><div id="detail-body"></div></dialog>
 <dialog id="picker">
   <h3>Choose a folder</h3>
   <div id="picker-path" class="muted"></div>
