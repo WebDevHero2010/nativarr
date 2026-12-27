@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import secrets
+import shutil
 import subprocess
 import threading
 import time
@@ -75,12 +76,60 @@ def video_staged_path(job_id: int, src: str) -> str:
     return os.path.join(os.path.dirname(src), video_staged_name(job_id))
 
 
+def clips_dir(job_id: int, src: str) -> str:
+    """Where the NAS puts a job's test clips for its worker: hidden, next to the original."""
+    return os.path.join(os.path.dirname(src), f"{STAGED_PREFIX}{job_id}-clips")
+
+
 def _remove_staged(job_id: int, src: str) -> None:
     for path in (staged_path(job_id, src), video_staged_path(job_id, src)):
         try:
             os.remove(path)
         except OSError:
             pass
+    _remove_clips(job_id, src)
+
+
+def _remove_clips(job_id: int, src: str) -> None:
+    _clip_jobs.pop(job_id, None)
+    shutil.rmtree(clips_dir(job_id, src), ignore_errors=True)
+
+
+_clip_jobs: dict[int, dict[str, Any]] = {}  # job id -> {"state": working|ready|failed, "clips", "error"}
+
+
+def clips(wid: str, job_id: int) -> dict[str, Any]:
+    """Cut a job's test clips on the NAS, from its own disk: much faster than a worker reading the original
+    over the network, especially for files without a seek index. The first call starts the cut; the worker
+    calls again until the clips are ready, then reads them through its folder mapping."""
+    job = _own_job(wid, job_id)
+    if not job:
+        raise WorkerError("The NAS took this job back")
+    state = _clip_jobs.get(job_id)
+    if state is None:
+        state = _clip_jobs[job_id] = {"state": "working", "clips": [], "error": ""}
+        threading.Thread(target=_cut_clips, args=(job_id, job["path"], state), daemon=True,
+                         name=f"clips-{job_id}").start()
+    return {"state": state["state"], "clips": state["clips"], "error": state["error"]}
+
+
+def _cut_clips(job_id: int, src: str, state: dict[str, Any]) -> None:
+    from . import cliptest
+    folder = clips_dir(job_id, src)
+
+    def check() -> None:
+        if _clip_jobs.get(job_id) is not state:  # the job was cancelled, finished or taken back
+            raise cliptest.ClipTestError("stopped")
+    try:
+        info = probe.probe(src)
+        shutil.rmtree(folder, ignore_errors=True)
+        paths = cliptest.cut_all(converter.FFMPEG, src, cliptest.points(float(info.get("duration") or 0)), folder,
+                                 note=lambda text: converter.event(job_id, "NAS: " + text), check=check)
+        state.update(state="ready", clips=paths)
+    except (cliptest.ClipTestError, probe.ProbeError, OSError) as e:
+        state.update(state="failed", error=str(e)[:500])
+        if _clip_jobs.get(job_id) is not state:
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 def _worker(wid: str) -> dict[str, Any]:
@@ -197,7 +246,7 @@ def claim(wid: str) -> dict[str, Any]:
                             "quality": s.quality, "min_savings_percent": s.min_savings_percent,
                             "size": os.path.getsize(src),
                             "clip_test": {"mode": s.quality_check, "min": s.quality_min,
-                                          "force": bool(job.get("force"))}}}
+                                          "force": bool(job.get("force")), "nas_cuts": True}}}
     _touch(wid, "Waiting for work")
     return {"job": None, "reason": "Nothing in the queue"}
 
@@ -269,6 +318,7 @@ def complete(wid: str, job_id: int, encoder: str | None = None, deinterlaced: in
     if not job:
         raise WorkerError("The NAS took this job back, so the result wasn't used")
     src = job["path"]
+    _remove_clips(job_id, src)
     produced = video_staged_path(job_id, src) if video_only else staged_path(job_id, src)
     if not os.path.exists(produced):
         db.execute("UPDATE jobs SET status='failed', message=?, finished_at=?, progress=0, lease_until=NULL "
@@ -369,6 +419,7 @@ def clip_failed(wid: str, job_id: int, summary: str) -> dict[str, Any]:
     job = _own_job(wid, job_id)
     if not job:
         raise WorkerError("The NAS took this job back")
+    _remove_clips(job_id, job["path"])
     message = converter.clip_failed_message(summary)
     db.execute("UPDATE files SET no_convert=1, savings=0 WHERE id=?", (job["file_id"],))
     from . import scanner

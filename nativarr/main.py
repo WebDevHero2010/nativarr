@@ -785,6 +785,11 @@ def worker_complete(request: Request, data: dict = Body(...)):
                         bool(data.get("video_only")), bool(data.get("clip_checked")), data.get("clip_summary"))
 
 
+@app.post("/api/worker/clips")
+def worker_clips(request: Request, data: dict = Body(...)):
+    return _worker_call(request, remote.clips, str(data.get("worker_id", "")), int(data.get("job_id", 0)))
+
+
 @app.post("/api/worker/clip-failed")
 def worker_clip_failed(request: Request, data: dict = Body(...)):
     return _worker_call(request, remote.clip_failed, str(data.get("worker_id", "")), int(data.get("job_id", 0)),

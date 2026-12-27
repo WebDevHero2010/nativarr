@@ -262,6 +262,39 @@ def test_clip_test_raises_quality_until_it_passes(env, monkeypatch):
     assert any("checked on short clips before the encode" in e["text"] for e in events)
 
 
+def test_clips_are_cut_in_one_pass_without_a_seek_index(tmp_path, monkeypatch):
+    """Moby Dick: no seek index, so each seek read the file from the start over the network and timed out.
+    After one slow seek, the remaining clips come from a single pass through the file."""
+    import subprocess
+    from nativarr import cliptest, converter
+    src = tmp_path / "noindex.mkv"
+    ff = converter.FFMPEG
+    # Written to a pipe, the MKV has no cues (seek index), like many older rips.
+    with open(src, "wb") as out:
+        subprocess.run([ff, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=60",
+                        "-c:v", "libx264", "-g", "24", "-f", "matroska", "-"], stdout=out, check=True)
+    wanted = cliptest.points(60.0)
+    real = cliptest.cut
+    calls = []
+
+    def slow_after_first(*a, **k):
+        calls.append(a[2])
+        if len(calls) > 1:
+            raise cliptest._TimedOut()
+        return real(*a, **k)
+    monkeypatch.setattr(cliptest, "cut", slow_after_first)
+    notes = []
+    paths = cliptest.cut_all(ff, str(src), wanted, str(tmp_path / "clips"), note=notes.append)
+    assert len(paths) == 3 and all(os.path.getsize(p) > 1000 for p in paths)
+    assert any("no seek index" in n for n in notes), notes
+    for p, (start, length) in zip(paths, wanted):
+        out = subprocess.run([ff, "-v", "error", "-i", p, "-map", "0:v:0", "-f", "null", "-", "-progress", "pipe:1"],
+                             capture_output=True, text=True).stdout
+        frames = int([ln for ln in out.splitlines() if ln.startswith("frame=")][-1].split("=")[1])
+        assert abs(frames - length * 24) <= 26, (p, frames)  # within a keyframe interval of 8 s
+    assert sorted(os.listdir(tmp_path / "clips")) == ["clip0.mkv", "clip1.mkv", "clip2.mkv"]  # no pieces left
+
+
 def test_failed_whole_file_check_keeps_the_encode_for_review(env, monkeypatch):
     """When the whole file is compared (the clip test couldn't run) and fails, the encode is kept, hidden."""
     from fastapi.testclient import TestClient
