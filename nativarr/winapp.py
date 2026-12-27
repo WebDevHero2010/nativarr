@@ -49,7 +49,7 @@ from urllib.parse import urlparse  # noqa: E402
 
 from PIL import Image, ImageDraw  # noqa: E402
 
-from nativarr import __version__, converter, probe  # noqa: E402
+from nativarr import __version__, converter, probe, updater  # noqa: E402
 from nativarr.worker import Hooks, Mapping, Server, ServerError, Worker, WorkerConfig, to_local  # noqa: E402
 
 log = logging.getLogger("nativarr.winapp")
@@ -161,6 +161,8 @@ class WinHooks(Hooks):
         self.app = app
 
     def hold_reason(self) -> str | None:
+        if self.app.updating:
+            return f"Updating to v{self.app.updating}: back in a minute"
         if self.app.cfg.pause_on_battery and on_battery():
             return "Paused: running on battery. Plug in to continue."
         return None
@@ -182,6 +184,10 @@ class App:
         self.state: dict = {"status": "setup", "detail": "Open Settings to connect to Nativarr"}
         self._last_notified: str | None = None
         self._icons = {c: make_icon(c) for c in set(COLORS.values())}
+        self.updating: str | None = None      # the version being installed (no new jobs meanwhile)
+        self._update_busy = False
+        self._update_told: str | None = None  # "update available" shown once per version when auto is off
+        self._update_failed_at = 0.0
 
     # -- worker thread
     def configured(self) -> bool:
@@ -207,6 +213,10 @@ class App:
     # -- tray
     def refresh(self, state: dict) -> None:
         self.state = state
+        server = self.worker.server_version if self.worker else None
+        if server and server != "0" and server != getattr(self, "_seen_server", None):
+            self._seen_server = server  # the NAS was updated (or just connected): see if this app should follow
+            self.ui.put("auto-update")
         if not self.icon:
             return
         status = state.get("status", "idle")
@@ -249,6 +259,7 @@ class App:
             item("Pause converting", self.toggle_pause, checked=self.paused),
             item("Settings…", lambda *_: self.ui.put("settings")),
             item("Open log folder", lambda *_: os.startfile(str(data_dir())) if os.name == "nt" else None),
+            item("Check for updates", lambda *_: self.ui.put("check-update")),
             pystray.Menu.SEPARATOR,
             item(f"About (version {__version__})",
                  lambda *_: webbrowser.open("https://github.com/WebDevHero2010/nativarr#remote-workers")),
@@ -271,7 +282,59 @@ class App:
         if not self.configured():
             self.root.after(500, self.open_settings)
         self.root.after(200, self._poll)
+        self.root.after(90_000, self._update_timer)
         self.root.mainloop()
+
+    # -- updates: follow the NAS's version
+    def _update_timer(self) -> None:
+        self.check_update(manual=False)
+        self.root.after(3_600_000, self._update_timer)  # hourly, and right after the NAS is updated (hello)
+
+    def check_update(self, manual: bool) -> None:
+        import time
+        if self._update_busy:
+            if manual:
+                message_box(f"Already updating to v{self.updating or '…'}.")
+            return
+        server = self.worker.server_version if self.worker else None
+        version = updater.wanted(__version__, server)
+        if not version:
+            if manual:
+                same = server and server != "0"
+                message_box(f"You're up to date: version {__version__}"
+                            + (f", and the NAS has {server}." if same else ".")
+                            + ("" if same else " (Connect to Nativarr to compare with the NAS.)"))
+            return
+        if not manual and not self.cfg.auto_update:
+            if self._update_told != version and self.icon:
+                self._update_told = version
+                try:
+                    self.icon.notify(f"Version {version} is available (the NAS has it). Use Check for updates in this "
+                                     "menu to install it.", APP_NAME)
+                except Exception:
+                    pass
+            return
+        if not manual and time.time() - self._update_failed_at < 3 * 3600:
+            return  # it failed a moment ago; try again later
+        self._update_busy = True
+        threading.Thread(target=self._do_update, args=(version, manual), daemon=True, name="update").start()
+
+    def _do_update(self, version: str, manual: bool) -> None:
+        import time
+        log.info("Updating to %s (the NAS's version)", version)
+        try:
+            setup = updater.download(version)
+        except updater.UpdateError as e:
+            log.warning("Update failed: %s", e)
+            self._update_failed_at = time.time()
+            self._update_busy = False
+            if manual:
+                message_box(f"Couldn't update: {e}\n\nYou can download the Setup from GitHub instead.")
+            return
+        self.updating = version  # no new jobs from now on; let a running conversion finish
+        while self.worker and self.worker.state.get("status") == "working":
+            time.sleep(5)
+        self.ui.put(("install", str(setup)))
 
     def _poll(self) -> None:
         try:
@@ -279,11 +342,32 @@ class App:
                 action = self.ui.get_nowait()
                 if action == "settings":
                     self.open_settings()
+                elif action == "check-update":
+                    self.check_update(manual=True)
+                elif action == "auto-update":
+                    self.check_update(manual=False)
+                elif isinstance(action, tuple) and action[0] == "install":
+                    return self.install_update(Path(action[1]))
                 elif action == "quit":
                     return self.quit()
         except queue.Empty:
             pass
         self.root.after(200, self._poll)
+
+    def install_update(self, setup: Path) -> None:
+        """Hand any job back, start the Setup (which replaces this app and starts it again), and quit."""
+        self.refresh({"status": "stopped", "detail": f"Updating to v{self.updating}…"})
+        self.stop_worker()
+        try:
+            updater.launch(setup)
+        except OSError as e:
+            log.warning("Couldn't start the update: %s", e)
+            self.updating, self._update_busy = None, False
+            self.start_worker()
+            return
+        if self.icon:
+            self.icon.stop()
+        self.root.destroy()
 
     def quit(self) -> None:
         self.refresh({"status": "stopped", "detail": "Stopping…"})
@@ -343,6 +427,7 @@ class SettingsWindow:
             "temp": tk.StringVar(value=cfg.temp_dir),
             "battery": tk.BooleanVar(value=cfg.pause_on_battery),
             "startup": tk.BooleanVar(value=cfg.start_with_windows),
+            "autoupdate": tk.BooleanVar(value=cfg.auto_update),
         }
         r = 0
 
@@ -395,6 +480,9 @@ class SettingsWindow:
         ttk.Checkbutton(f, text="Start when I sign in to Windows", variable=self.vars["startup"]).grid(
             row=r, column=1, sticky="w")
         r += 1
+        ttk.Checkbutton(f, text="Install updates automatically (matches the NAS's version, between conversions)",
+                        variable=self.vars["autoupdate"]).grid(row=r, column=1, columnspan=2, sticky="w")
+        r += 1
 
         self.result = ttk.Label(f, text="", wraplength=520)
         self.result.grid(row=r, column=0, columnspan=3, sticky="w", pady=(12, 0))
@@ -428,7 +516,7 @@ class SettingsWindow:
         return WorkerConfig(server=server, token=v["token"].strip(), name=v["name"].strip() or "Worker",
                             id=self.app.cfg.id, mappings=[Mapping(nas, local)] if local else [],
                             encoder=encoder, engine=engine, temp_dir=v["temp"].strip(), pause_on_battery=v["battery"],
-                            start_with_windows=v["startup"])
+                            start_with_windows=v["startup"], auto_update=v["autoupdate"])
 
     def say(self, text: str, ok: bool | None = None) -> None:
         color = {True: "#1a7f37", False: "#cf222e", None: "#444"}[ok]
