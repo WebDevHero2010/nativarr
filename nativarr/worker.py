@@ -27,7 +27,7 @@ from typing import Any, Callable
 
 import httpx
 
-from . import __version__, config, converter, handbrake, probe
+from . import __version__, cliptest, config, converter, handbrake, probe
 
 log = logging.getLogger("nativarr.worker")
 
@@ -310,6 +310,21 @@ class Worker:
             ok = False
             fix = job.get("kind") == "fix"
             send_video = False
+            clip = None  # the clip test's result, when the settings were tested on short clips first
+            ct = job.get("clip_test") or {}  # sent by Nativarr 0.8.5+ on the NAS
+            if self.hb and ct and ct.get("mode") != "off" and not ct.get("force") and not fix:
+                try:
+                    clip = self._clip_test(src, jid, encoder, settings, info, ct)
+                except cliptest.ClipTestError as e:
+                    self._note(jid, f"The clip test couldn't run ({e}); the NAS will check the whole file "
+                                    "afterwards instead", "warning")
+                if clip and not clip["passed"] and ct.get("mode") == "keep":
+                    result = self._retry(lambda: self.server.call("clip-failed", job_id=jid,
+                                                                  summary=clip["summary"]))
+                    self._set("idle", f"{name}: {result.get('message', 'kept the original')}", progress=None)
+                    return
+                if clip:
+                    settings = settings.model_copy(update={"quality": clip["quality"]})
             if self.hb:
                 # Nativarr 0.8.3+ puts the original's other tracks back itself (it has the original on its own
                 # disk), so only the new video crosses the network.
@@ -351,7 +366,8 @@ class Worker:
             self._set("working", f"{name}: the NAS is checking the result", progress=99.9)
             result = self._retry(lambda: self.server.call("complete", job_id=jid, encoder=used,
                                                           deinterlaced=deint[0], frames=deint[1],
-                                                          video_only=send_video))
+                                                          video_only=send_video, clip_checked=bool(clip),
+                                                          clip_summary=clip["summary"] if clip else None))
             self._set("idle", f"{name}: {result.get('message') or result.get('status')}", progress=None)
             self.state["last"] = {"name": name, "status": result.get("status"), "message": result.get("message")}
             self._remove(str(tmp))  # the NAS has its copy; free the temp space before the next job
@@ -371,6 +387,43 @@ class Worker:
         finally:
             self._remove(str(tmp))
             self._remove(str(video_only))
+
+    def _clip_test(self, src: str, jid: int, encoder: str, settings: config.Settings, info: dict,
+                   ct: dict[str, Any]) -> dict[str, Any]:
+        """Try the HandBrake settings on short clips first, raising the quality until they pass."""
+        hb_enc = handbrake.encoder_for(encoder, info)
+        used = handbrake.label(hb_enc)
+        ten_bit = ((info.get("video") or [{}])[0].get("bit_depth") or 8) > 8
+        work = cliptest.workdir_for(self.cfg.temp_folder(), jid)
+
+        def hb_run(cmd: list[str]) -> subprocess.CompletedProcess:
+            return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
+                                  timeout=1800, creationflags=probe.NO_WINDOW)
+
+        def encode(clip: str, out: str, q: int) -> tuple[bool, str, tuple[int, int]]:
+            r = hb_run(handbrake.video_command(self.hb, clip, out, hb_enc, q))  # type: ignore[arg-type]
+            return r.returncode == 0, (r.stderr.strip().splitlines() or [""])[-1][:300], handbrake.deinterlaced(r.stderr)
+
+        def reference(clip: str, out: str) -> bool:
+            return hb_run(cliptest.handbrake_reference_command(self.hb, clip, out, ten_bit)).returncode == 0  # type: ignore[arg-type]
+
+        def check() -> None:
+            if self.stop_event.is_set():
+                raise Cancelled("Worker stopped")
+
+        self._set("working", f"{os.path.basename(src)}: testing short clips", progress=0.0)
+        try:
+            with self._heartbeat(jid, 0, "Testing the settings on short clips", used):
+                result = cliptest.run(converter.FFMPEG, src, info, work, settings.quality, float(ct.get("min") or 85),
+                                      encode, reference, search=True, note=lambda text: self._note(jid, text),
+                                      check=check)
+        except subprocess.TimeoutExpired as e:
+            raise cliptest.ClipTestError(f"a clip took too long ({e})") from e
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        self._note(jid, result["summary"], "info" if result["passed"] else "warning")
+        self._note(jid, result["report"], "detail")
+        return result
 
     def _with_handbrake(self, src: str, video_only: Path, out: Path, jid: int, encoder: str,
                         settings: config.Settings, info: dict,

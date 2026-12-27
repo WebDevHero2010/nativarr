@@ -195,7 +195,9 @@ def claim(wid: str) -> dict[str, Any]:
                             "video_staged_name": video_staged_name(job["id"]),
                             "kind": job["kind"] or "convert", "max_growth": converter.FIX_MAX_GROWTH,
                             "quality": s.quality, "min_savings_percent": s.min_savings_percent,
-                            "size": os.path.getsize(src)}}
+                            "size": os.path.getsize(src),
+                            "clip_test": {"mode": s.quality_check, "min": s.quality_min,
+                                          "force": bool(job.get("force"))}}}
     _touch(wid, "Waiting for work")
     return {"job": None, "reason": "Nothing in the queue"}
 
@@ -256,7 +258,8 @@ def progress(wid: str, job_id: int, pct: float | None, message: str | None, enco
 
 
 def complete(wid: str, job_id: int, encoder: str | None = None, deinterlaced: int = 0,
-             frames: int = 0, video_only: bool = False) -> dict[str, Any]:
+             frames: int = 0, video_only: bool = False, clip_checked: bool = False,
+             clip_summary: str | None = None) -> dict[str, Any]:
     """The worker has written its result next to the original. The NAS checks it and swaps it in, in the
     background: the quality check on a long movie can take many minutes on a NAS, and the worker shouldn't
     sit waiting (and look gone) meanwhile. While the NAS checks, the job has no lease, so it isn't taken
@@ -280,8 +283,10 @@ def complete(wid: str, job_id: int, encoder: str | None = None, deinterlaced: in
     if started:
         converter.event(job_id, f"{w['name']} finished encoding" + (f" with {converter.ENCODER_NAMES.get(encoder, encoder)}" if encoder else "")
                         + " and copied the result next to the original")
+        if clip_checked:
+            db.execute("UPDATE jobs SET clip_checked=1, quality=? WHERE id=?", ((clip_summary or "")[:500], job_id))
         job = {**dict(job), "deinterlaced": int(deinterlaced or 0), "frames": int(frames or 0),
-               "video_only": bool(video_only)}
+               "video_only": bool(video_only), "clip_checked": bool(clip_checked)}
         threading.Thread(target=_finish_remote, args=(job, w, wid, produced), daemon=True,
                          name=f"check-{job_id}").start()
     return {"status": "checking", "message": "Sent back; the NAS is checking it before it replaces the original"}
@@ -356,6 +361,23 @@ def too_big(wid: str, job_id: int, new_size: int) -> dict[str, Any]:
         converter.skip_too_big(dict(job), old_size, int(new_size), config.load(), finish)
     _touch(wid, "Waiting for work", None)
     return result
+
+
+def clip_failed(wid: str, job_id: int, summary: str) -> dict[str, Any]:
+    """The worker's clip test didn't pass even at the best quality it tried, so the full encode was never run."""
+    w = _worker(wid)
+    job = _own_job(wid, job_id)
+    if not job:
+        raise WorkerError("The NAS took this job back")
+    message = converter.clip_failed_message(summary)
+    db.execute("UPDATE files SET no_convert=1, savings=0 WHERE id=?", (job["file_id"],))
+    from . import scanner
+    scanner.reanalyze_all()
+    converter.event(job_id, f"Skipped on {w['name']}: {message}")
+    db.execute("UPDATE jobs SET status='skipped', message=?, finished_at=?, progress=0, lease_until=NULL, quality=? "
+               "WHERE id=?", (message, db.now(), (summary or "")[:500], job_id))
+    _touch(wid, "Waiting for work", None)
+    return {"status": "skipped", "message": message}
 
 
 def fail(wid: str, job_id: int, message: str) -> dict[str, Any]:

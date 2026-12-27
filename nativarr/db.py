@@ -154,6 +154,10 @@ def init() -> None:
         if "worker" not in jcols:  # 0.6.0: remote workers
             c.execute("ALTER TABLE jobs ADD COLUMN worker TEXT")
             c.execute("ALTER TABLE jobs ADD COLUMN lease_until REAL")
+        if "force" not in jcols:  # 0.8.5: "Convert anyway", clip-tested results, encodes kept for review
+            c.execute("ALTER TABLE jobs ADD COLUMN force INTEGER DEFAULT 0")
+            c.execute("ALTER TABLE jobs ADD COLUMN clip_checked INTEGER DEFAULT 0")
+            c.execute("ALTER TABLE jobs ADD COLUMN review_path TEXT")
         c.execute("CREATE INDEX IF NOT EXISTS files_action ON files(action)")
         version = c.execute("PRAGMA user_version").fetchone()[0]
         if version < 1:

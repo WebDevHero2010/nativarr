@@ -675,7 +675,24 @@ function renderWorker(w) {
   $("#pause-btn").dataset.paused = w.paused ? "1" : "";
   if (w.status === "running") loadJobs(true);
 }
+function jobActions(j) {
+  // After a picture-check skip: use the kept encode, discard it, or convert again without the check.
+  if (j.status !== "skipped") return "";
+  const m = j.message || "";
+  const picture = m.includes("Picture quality dropped") || m.includes("didn't reach the minimum");
+  const b = [];
+  if (j.review_path) {
+    b.push(`<button class="small primary use-kept" data-id="${j.id}" title="Replace the original with the new file that was kept for review">Use it anyway</button>`);
+    b.push(`<button class="small discard-kept" data-id="${j.id}" title="Delete the kept file">Discard</button>`);
+  } else if (picture && j.kind !== "fix") {
+    b.push(`<button class="small convert-anyway" data-id="${j.id}" title="Queue it again and convert without the picture check">Convert anyway</button>`);
+  }
+  return b.length ? `<div class="job-actions">${b.join("")}</div>` : "";
+}
 function jobResult(j) {
+  return jobResultText(j) + jobActions(j);
+}
+function jobResultText(j) {
   const msg = esc(j.message || "");
   if (j.status === "done" && j.kind === "fix" && j.old_size && j.new_size && j.new_size > j.old_size) {
     return `<div>${gb(j.old_size)} → ${gb(j.new_size)}</div><div class="muted" style="font-size:12px">${msg}</div>`;
@@ -748,6 +765,22 @@ async function loadJobs(quiet) {
       ${openJobs.has(j.id) ? `<tr class="timeline-row"><td colspan="5"><div class="timeline" id="tl-${j.id}"><span class="muted">Loading…</span></div></td></tr>` : ""}`).join("")
       || `<tr><td colspan="5" class="muted">The queue is empty. Pick files in Library, or queue every candidate above.</td></tr>`;
     kept.forEach((el, id) => { const fresh = $(`#tl-${id}`); if (fresh) fresh.replaceWith(el); });
+    $$("#job-table .use-kept").forEach((b) => b.addEventListener("click", (e) => run(async () => {
+      e.stopPropagation();
+      if (!confirm("Replace the original with the kept file? The original is replaced (a copy goes to the backup folder, if one is set in Settings).")) return;
+      await api(`/api/jobs/${b.dataset.id}/use-kept`, { method: "POST" }); toast("Using the kept file"); loadJobs();
+    })));
+    $$("#job-table .discard-kept").forEach((b) => b.addEventListener("click", (e) => run(async () => {
+      e.stopPropagation();
+      if (!confirm("Delete the kept file? The original stays as it is.")) return;
+      await api(`/api/jobs/${b.dataset.id}/discard-kept`, { method: "POST" }); loadJobs();
+    })));
+    $$("#job-table .convert-anyway").forEach((b) => b.addEventListener("click", (e) => run(async () => {
+      e.stopPropagation();
+      if (!confirm("Convert this file again without the picture check? The original is replaced if the result is smaller and plays.")) return;
+      const r = await api(`/api/jobs/${b.dataset.id}/convert-anyway`, { method: "POST" });
+      toast(r.added ? "Queued" : "Already queued"); loadJobs();
+    })));
     $$("#job-table .cancel").forEach((b) => b.addEventListener("click", (e) => run(async () => { e.stopPropagation(); await api(`/api/jobs/${b.dataset.id}/cancel`, { method: "POST" }); loadJobs(); })));
     $$("#job-table .jobrow").forEach((r) => r.addEventListener("click", (e) => {
       if (e.target.closest("button")) return;

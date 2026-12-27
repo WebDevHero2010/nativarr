@@ -1,6 +1,7 @@
 """Server and remote worker together: the worker reads the library through a "share" (a symlink standing in
 for \\\\nas\\Plex), encodes, copies the result back, and the server checks it and swaps it in."""
 import os
+import subprocess
 import threading
 import time
 
@@ -403,9 +404,15 @@ def test_worker_encodes_with_handbrake(setup):
     info = probe.probe(str(src))
     assert info["video"][0]["codec"] == "hevc" and len(info["audio"]) == 1 and len(info["subtitles"]) == 1
     text = " | ".join(e["text"] for e in setup["client"].get(f"/api/jobs/{job['id']}/events").json())
-    assert "found combing" in text and "deinterlaced the same way" in text and "Picture quality" in text, text
+    # The settings were tested on a clip first (with a HandBrake-made lossless reference), so the whole file
+    # isn't compared again afterwards.
+    assert "Testing the settings on 1 short clips" in text and "Clips passed at quality" in text, text
+    assert "Clip test details" in text and "reference: the clip through HandBrake" in text, text
+    assert "found combing" in text and "checked on short clips before the encode" in text, text
+    assert "Picture quality:" not in text, text
     assert "Putting the original audio, subtitles and chapters back (on the NAS" in text, text
-    assert db.one("SELECT quality FROM jobs WHERE id=?", (job["id"],))["quality"]
+    assert db.one("SELECT quality FROM jobs WHERE id=?", (job["id"],))["quality"].startswith("Clips passed")
+    assert not [p for p in os.listdir(w.cfg.temp_folder()) if "clips" in p]
     assert not [p for p in os.listdir(src.parent) if p.startswith(".nativarr")]   # nothing left behind
 
 
@@ -448,3 +455,36 @@ def test_silent_handbrake_is_stopped(setup, monkeypatch):
     t0 = time.time()
     code, err, _ = w._run_handbrake(cmd, job["id"], "HandBrake (x265)", {"duration": 10, "video": [{"fps": 24}]})
     assert code != 0 and time.time() - t0 < 30
+
+
+@pytest.mark.skipif(not __import__("nativarr.handbrake", fromlist=["find"]).find(), reason="HandBrakeCLI not installed")
+def test_worker_clip_test_failure_skips_the_full_encode(setup, monkeypatch):
+    """The clips can't pass even at better settings: reported within minutes, no full encode, original kept."""
+    from nativarr import cliptest, config, converter, db, handbrake, probe, scanner
+    movies = setup["movies"]
+    src = movies / "Hard (2011)" / "Hard (2011).mkv"
+    src.parent.mkdir(parents=True)
+    subprocess.run([converter.FFMPEG, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=3",
+                    "-c:v", "libx264", "-b:v", "6M", str(src)], check=True)
+    config.save(config.load().model_copy(update={"quality_check": "keep", "quality_min": 85}))
+    monkeypatch.setattr(cliptest, "score", lambda *a, **k: {"method": "vmaf", "score": 50.0, "spread": {},
+                                                           "passed": False})
+    full = []
+    w = setup["worker"]
+    real = w._run_handbrake
+    monkeypatch.setattr(w, "_run_handbrake", lambda *a, **k: full.append(1) or real(*a, **k))
+    db.execute("DELETE FROM files")
+    scanner.run_scan()
+    converter.enqueue([db.one("SELECT id FROM files WHERE path LIKE '%Hard%'")["id"]])
+    w.hb = handbrake.find()
+    job = _claim(w)
+    assert job["clip_test"] == {"mode": "keep", "min": 85, "force": False}
+    w.run_job(job)
+    j = db.one("SELECT * FROM jobs WHERE id=?", (job["id"],))
+    assert j["status"] == "skipped" and "didn't reach the minimum" in j["message"], j
+    assert "tried 24, 22, 20, 18" in j["message"] and "Convert anyway" in j["message"], j
+    assert not full                                                       # the full encode never ran
+    assert probe.probe(str(src))["video"][0]["codec"] == "h264"
+    assert db.one("SELECT no_convert FROM files WHERE path LIKE '%Hard%'")["no_convert"] == 1
+    assert not [p for p in os.listdir(src.parent) if p.startswith(".nativarr")]
+    assert not [p for p in os.listdir(w.cfg.temp_folder()) if "clips" in p]
