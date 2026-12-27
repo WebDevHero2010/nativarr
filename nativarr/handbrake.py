@@ -55,17 +55,22 @@ def label(hb_encoder: str) -> str:
     return f"HandBrake ({NAMES.get(base, base)})"
 
 
-def video_command(hb: str, src: str, out: str, hb_encoder: str, quality: int, tune: str | None = None) -> list[str]:
+def video_command(hb: str, src: str, out: str, hb_encoder: str, quality: int, tune: str | None = None,
+                  bitrate: int | None = None, decomb: bool = True) -> list[str]:
     """Encode the first video track only, at the source's size and frame timing, deinterlacing combed frames.
-    tune='animation' uses x265's animation tuning (the hardware encoders have none)."""
+    tune='animation' uses x265's animation tuning (the hardware encoders have none).
+    bitrate (bits/s): aim for this average instead of a quality level (playback fixes keep about the
+    original's size). decomb=False: the field check found no interlacing, so nothing is deinterlaced (comb
+    detection can misread fine line art in clean digital animation)."""
     family = hb_encoder.split("_")[0]
     extra = ["--encoder-tune", tune] if tune and family == "x265" else []
+    rate = ["--vb", str(max(100, bitrate // 1000))] if bitrate else ["-q", str(quality)]
     return [hb, "-i", src, "-t", "1", "-o", out,  # -t 1: the first (only) title, not a time limit
             "--format", "av_mkv",
-            "-e", hb_encoder, "-q", str(quality), "--encoder-preset", PRESETS.get(family, "medium"), *extra,
+            "-e", hb_encoder, *rate, "--encoder-preset", PRESETS.get(family, "medium"), *extra,
             "--audio", "none", "--subtitle", "none", "--no-markers",
             "--crop-mode", "none", "--auto-anamorphic",   # never crop or resize
-            "--comb-detect", "--decomb",                  # deinterlace only frames that show combing
+            *(["--comb-detect", "--decomb"] if decomb else []),  # deinterlace only frames that show combing
             "--vfr"]                                      # keep the source's frame timing
 
 

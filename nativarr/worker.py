@@ -336,7 +336,29 @@ class Worker:
                                     "are restored with ffmpeg's field matching")
             elif not fix and not self.hb and (info.get("video") or [{}])[0].get("interlaced"):
                 vf = telecine.FFMPEG_DEINTERLACE
-            ct["vf"], ct["use_hb"] = vf, use_hb
+            decomb = True
+            if use_hb and not telecine.candidate(info):
+                # Progressive sources too: deinterlace only when the fields show interlacing (Moby Dick's VC-1 does;
+                # clean digital anime doesn't, and comb detection misreads its fine lines).
+                with self._heartbeat(jid, 0, "Checking the fields for interlacing", encoder):
+                    fields = telecine.check_source(converter.FFMPEG, src, info)
+                decomb = telecine.needs_deinterlace(fields, info)
+                self._note(jid, telecine.progressive_note(fields, decomb))
+            bitrate = None
+            if fix:
+                known = (info.get("video") or [{}])[0].get("bitrate")
+                with self._heartbeat(jid, 0, "Measuring the original's video bitrate", encoder):
+                    measured = known or probe.measure_video_bitrate(src)
+                if measured:
+                    info = {**info, "video": [{**(info.get("video") or [{}])[0], "bitrate": measured},
+                                              *(info.get("video") or [])[1:]]}
+                bitrate = converter.fix_bitrate(info)
+                if bitrate:
+                    self._note(jid, f"Playback fix: aiming for about {bitrate / 1e6:.2f} Mbps, close to the original "
+                                    f"video's {converter.source_video_bps(info) / 1e6:.2f} Mbps"
+                                    + (" (measured from the file)" if measured and not known else "")
+                                    + ", so the file stays about the same size")
+            ct["vf"], ct["use_hb"], ct["decomb"] = vf, use_hb, decomb
             if ct and ct.get("mode") and ct.get("mode") != "off" and not ct.get("force") and not fix:
                 try:
                     clip = self._clip_test(src, jid, encoder, settings, info, ct)
@@ -370,7 +392,8 @@ class Worker:
                 send_video = _version(self.server_version) >= (0, 8, 3)
                 ok, used, deint = self._with_handbrake(src, video_only, tmp, jid, encoder, settings, info,
                                                        remux_here=not send_video, tune=job.get("tune"),
-                                                       stereo_mode=job.get("stereo_mode"))
+                                                       stereo_mode=job.get("stereo_mode"), bitrate=bitrate,
+                                                       decomb=decomb)
                 send_video = send_video and ok
             for cmd in ([] if ok else converter.build_commands(src, str(tmp), encoder, settings, info, fix,
                                                                job.get("tune"), vf)):
@@ -447,7 +470,8 @@ class Worker:
 
         def encode(clip: str, out: str, q: int) -> tuple[bool, str, tuple[int, int]]:
             if use_hb:
-                r = hb_run(handbrake.video_command(self.hb, clip, out, hb_enc, q, ct.get("tune")))  # type: ignore[arg-type]
+                r = hb_run(handbrake.video_command(self.hb, clip, out, hb_enc, q, ct.get("tune"),  # type: ignore[arg-type]
+                                                   decomb=ct.get("decomb", True)))
                 return (r.returncode == 0, (r.stderr.strip().splitlines() or [""])[-1][:300],
                         handbrake.deinterlaced(r.stderr))
             last = "ffmpeg failed"
@@ -460,7 +484,8 @@ class Worker:
             return False, last, (0, 0)
 
         def reference(clip: str, out: str) -> bool:
-            cmd = (cliptest.handbrake_reference_command(self.hb, clip, out, ten_bit) if use_hb  # type: ignore[arg-type]
+            cmd = (cliptest.handbrake_reference_command(self.hb, clip, out, ten_bit,  # type: ignore[arg-type]
+                                                        ct.get("decomb", True)) if use_hb
                    else telecine.reference_command(converter.FFMPEG, clip, out, vf or ""))
             return hb_run(cmd).returncode == 0
 
@@ -512,14 +537,16 @@ class Worker:
 
     def _with_handbrake(self, src: str, video_only: Path, out: Path, jid: int, encoder: str,
                         settings: config.Settings, info: dict, remux_here: bool = True,
-                        tune: str | None = None, stereo_mode: str | None = None) -> tuple[bool, str, tuple[int, int]]:
+                        tune: str | None = None, stereo_mode: str | None = None, bitrate: int | None = None,
+                        decomb: bool = True) -> tuple[bool, str, tuple[int, int]]:
         """Encode the video with HandBrake, then put the original's other tracks back with ffmpeg.
         Returns (worked, encoder label, (frames deinterlaced, total frames))."""
         hb_enc = handbrake.encoder_for(encoder, info)
         used = handbrake.label(hb_enc)
-        self._note(jid, f"Encoding the video with {used}, deinterlacing any frames that show combing")
+        self._note(jid, f"Encoding the video with {used}" + (", deinterlacing any frames that show combing" if decomb else "")
+                   + (f", at about {bitrate / 1e6:.1f} Mbps" if bitrate else ""))
         cmd = handbrake.video_command(self.hb, src, str(video_only), hb_enc, settings.quality,  # type: ignore[arg-type]
-                                      tune)
+                                      tune, bitrate, decomb)
         code, err, log_text = self._run_handbrake(cmd, jid, used, info)
         if code != 0 or not video_only.exists():
             self._note(jid, f"HandBrake couldn't encode it ({err}); using ffmpeg instead", "warning")

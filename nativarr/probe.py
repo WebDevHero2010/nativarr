@@ -124,6 +124,34 @@ def level_number(codec: str | None, raw: Any) -> float | None:
     return None
 
 
+def measure_video_bitrate(path: str, seconds: float = 120.0) -> int | None:
+    """The video track's real bitrate (bits/s) from its packet sizes over the first couple of minutes, for files
+    that don't record it (common in MKV). Reads from the start, so it doesn't depend on seeking."""
+    cmd = [FFPROBE, "-v", "error", "-select_streams", "v:0", "-read_intervals", f"%+{seconds:g}",
+           "-show_entries", "packet=size,pts_time", "-of", "csv=p=0", path]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=300,
+                             creationflags=NO_WINDOW).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    total, times = 0, []
+    for line in out.splitlines():
+        parts = line.strip().split(",")
+        if len(parts) < 2:
+            continue
+        try:
+            t, size = float(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        times.append(t)
+        total += size
+    if len(times) < 10:
+        return None
+    span = max(times) - min(times)
+    span += span / max(1, len(times) - 1)  # include the last frame's own duration
+    return int(total * 8 / span) if span > 0 else None
+
+
 def chroma(pix_fmt: str | None) -> str:
     p = pix_fmt or ""
     return "4:4:4" if "444" in p else "4:2:2" if "422" in p else "4:2:0"

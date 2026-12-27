@@ -160,12 +160,12 @@ def cut_all(ffmpeg: str, src: str, wanted: list[tuple[float, float]], folder: st
     return outs
 
 
-def handbrake_reference_command(hb: str, clip: str, out: str, ten_bit: bool) -> list[str]:
+def handbrake_reference_command(hb: str, clip: str, out: str, ten_bit: bool, decomb: bool = True) -> list[str]:
     """The clip through HandBrake with the same filters as the real encode, saved losslessly (x264 RF 0)."""
     return [hb, "-i", clip, "-t", "1", "-o", out, "--format", "av_mkv",
             "-e", "x264_10bit" if ten_bit else "x264", "-q", "0", "--encoder-preset", "ultrafast",
             "--audio", "none", "--subtitle", "none", "--no-markers",
-            "--crop-mode", "none", "--auto-anamorphic", "--comb-detect", "--decomb", "--vfr"]
+            "--crop-mode", "none", "--auto-anamorphic", *(["--comb-detect", "--decomb"] if decomb else []), "--vfr"]
 
 
 def score(ffmpeg: str, encoded: str, reference: str, info: dict, workdir: str, name: str,
