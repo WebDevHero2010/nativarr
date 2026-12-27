@@ -148,8 +148,11 @@ def test_worker_hours():
     assert converter.in_window(custom, night, worker=True) and not converter.in_window(custom, noon, worker=True)
     assert not converter.in_window(custom, night)                  # the NAS keeps its own hours
     converter.state["paused"] = False
-    assert "worker hours (22:00–06:00)" in converter._blocked(custom.model_copy(update={"pause_when_streaming": False}),
-                                                              None, worker=True)
+    # _blocked looks at the real clock, so use hours that never include now (2-3 hours ahead).
+    start, end = (datetime.now().hour + 2) % 24, (datetime.now().hour + 3) % 24
+    later = custom.model_copy(update={"pause_when_streaming": False, "worker_schedule_start": f"{start:02d}:00",
+                                      "worker_schedule_end": f"{end:02d}:00"})
+    assert f"worker hours ({start:02d}:00–{end:02d}:00)" in converter._blocked(later, None, worker=True)
 
 
 def test_backups_are_instant_and_cleaned_up(env):
