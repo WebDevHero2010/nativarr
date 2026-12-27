@@ -407,6 +407,7 @@ def test_worker_encodes_with_handbrake(setup):
     # The settings were tested on a clip first (with a HandBrake-made lossless reference), so the whole file
     # isn't compared again afterwards.
     assert "Testing the settings on 1 short clips" in text and "Clips passed at quality" in text, text
+    assert "Asking the NAS to cut the clips" in text and "NAS: Cutting 1 clips" in text, text
     assert "Clip test details" in text and "reference: the clip through HandBrake" in text, text
     assert "found combing" in text and "checked on short clips before the encode" in text, text
     assert "Picture quality:" not in text, text
@@ -478,7 +479,7 @@ def test_worker_clip_test_failure_skips_the_full_encode(setup, monkeypatch):
     converter.enqueue([db.one("SELECT id FROM files WHERE path LIKE '%Hard%'")["id"]])
     w.hb = handbrake.find()
     job = _claim(w)
-    assert job["clip_test"] == {"mode": "keep", "min": 85, "force": False}
+    assert job["clip_test"] == {"mode": "keep", "min": 85, "force": False, "nas_cuts": True}
     w.run_job(job)
     j = db.one("SELECT * FROM jobs WHERE id=?", (job["id"],))
     assert j["status"] == "skipped" and "didn't reach the minimum" in j["message"], j

@@ -414,9 +414,10 @@ class Worker:
         self._set("working", f"{os.path.basename(src)}: testing short clips", progress=0.0)
         try:
             with self._heartbeat(jid, 0, "Testing the settings on short clips", used):
+                ready = self._clips_from_nas(jid, check) if ct.get("nas_cuts") else None
                 result = cliptest.run(converter.FFMPEG, src, info, work, settings.quality, float(ct.get("min") or 85),
                                       encode, reference, search=True, note=lambda text: self._note(jid, text),
-                                      check=check)
+                                      check=check, clips=ready)
         except subprocess.TimeoutExpired as e:
             raise cliptest.ClipTestError(f"a clip took too long ({e})") from e
         finally:
@@ -424,6 +425,30 @@ class Worker:
         self._note(jid, result["summary"], "info" if result["passed"] else "warning")
         self._note(jid, result["report"], "detail")
         return result
+
+    def _clips_from_nas(self, jid: int, check: Callable[[], None]) -> list[str] | None:
+        """Ask the NAS to cut the clips from its own disk, and wait for them. None: cut them here instead."""
+        self._note(jid, "Asking the NAS to cut the clips (it reads the original from its own disk, much faster "
+                        "than over the network)")
+        while True:
+            check()
+            try:
+                r = self.server.call("clips", job_id=jid)
+            except ServerError as e:
+                if "took this job back" in str(e):
+                    raise Cancelled(str(e)) from e
+                log.warning("Asking the NAS for clips failed: %s", e)
+                return None
+            if r.get("state") == "ready":
+                local = [to_local(p, self.cfg.mappings) for p in r.get("clips") or []]
+                if local and all(p and os.path.exists(p) for p in local):
+                    return local  # type: ignore[return-value]
+                self._note(jid, "The NAS cut the clips, but this computer can't open them; cutting them here", "warning")
+                return None
+            if r.get("state") == "failed":
+                self._note(jid, f"The NAS couldn't cut the clips ({r.get('error')}); cutting them here", "warning")
+                return None
+            time.sleep(REPORT_EVERY)
 
     def _with_handbrake(self, src: str, video_only: Path, out: Path, jid: int, encoder: str,
                         settings: config.Settings, info: dict,

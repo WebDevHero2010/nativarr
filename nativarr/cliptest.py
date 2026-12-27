@@ -13,9 +13,11 @@ the lowest quality at which every clip passed. A file that fails is known within
 full encode."""
 from __future__ import annotations
 
+import glob
 import os
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -45,19 +47,103 @@ def points(duration: float) -> list[tuple[float, float]]:
     return [(round(duration * f, 2), CLIP_SECONDS) for f in CLIP_AT]
 
 
-def cut(ffmpeg: str, src: str, start: float, length: float, out: str) -> str:
-    """Copy a few seconds of the original's video, untouched. Returns an error, or '' if it worked."""
+QUICK_CUT = 90        # seconds a seek-and-cut may take before the file is assumed to have no seek index
+ONE_PASS_LIMIT = 4 * 3600
+
+
+class _TimedOut(Exception):
+    pass
+
+
+def _run(cmd: list[str], limit: float, check: Callable[[], None]) -> tuple[int, str]:
+    """Run ffmpeg, calling check() every second (it may raise to stop). Raises _TimedOut past the limit."""
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                            text=True, errors="replace", creationflags=NO_WINDOW)
+    t0 = time.time()
+    try:
+        while proc.poll() is None:
+            check()
+            if time.time() - t0 > limit:
+                raise _TimedOut()
+            time.sleep(1)
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    return proc.returncode, proc.stderr.read() if proc.stderr else ""
+
+
+def cut(ffmpeg: str, src: str, start: float, length: float, out: str, limit: float = QUICK_CUT,
+        check: Callable[[], None] = lambda: None) -> str:
+    """Copy a few seconds of the original's video, untouched, by seeking. Returns an error, or '' if it
+    worked. Raises _TimedOut when the seek takes too long (a file without a seek index)."""
     cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-v", "error", "-ss", f"{start:.3f}", "-i", src,
            "-t", f"{length:.3f}", "-map", "0:v:0", "-c", "copy", "-an", "-sn", "-dn",
            "-avoid_negative_ts", "make_zero", out]
     try:
-        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
-                           timeout=900, creationflags=NO_WINDOW)
-    except (OSError, subprocess.TimeoutExpired) as e:
+        code, err = _run(cmd, limit, check)
+    except OSError as e:
         return str(e)
-    if r.returncode != 0 or not os.path.exists(out) or os.path.getsize(out) < 1000:
-        return (r.stderr.strip().splitlines() or ["the clip came out empty"])[-1]
+    if code != 0 or not os.path.exists(out) or os.path.getsize(out) < 1000:
+        return (err.strip().splitlines() or ["the clip came out empty"])[-1]
     return ""
+
+
+def cut_in_one_pass(ffmpeg: str, src: str, wanted: list[tuple[float, float]], outs: list[str],
+                    check: Callable[[], None] = lambda: None) -> str:
+    """Cut several clips while reading the file once from the start: for files without a seek index, where
+    every seek means reading from the beginning anyway. Returns an error, or '' if it worked."""
+    folder = os.path.dirname(outs[0])
+    times = []
+    for start, length in wanted:
+        times += [start, start + length]
+    pattern = os.path.join(folder, "pass%03d.mkv")
+    cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-v", "error", "-i", src, "-map", "0:v:0", "-c", "copy",
+           "-an", "-sn", "-dn", "-t", f"{times[-1] + 1:.3f}",  # stop reading after the last clip
+           "-f", "segment", "-segment_format", "matroska", "-reset_timestamps", "1",
+           "-segment_times", ",".join(f"{t:.3f}" for t in times), pattern]
+    try:
+        code, err = _run(cmd, ONE_PASS_LIMIT, check)
+    except OSError as e:
+        return str(e)
+    except _TimedOut:
+        return "reading through the file took too long"
+    parts = sorted(glob.glob(os.path.join(folder, "pass*.mkv")))
+    try:
+        if code != 0:
+            return (err.strip().splitlines() or ["ffmpeg failed"])[-1]
+        for n, out in enumerate(outs):  # pieces alternate: before a clip, the clip, between clips, ...
+            piece = os.path.join(folder, f"pass{2 * n + 1:03d}.mkv")
+            if not os.path.exists(piece) or os.path.getsize(piece) < 1000:
+                return "a clip came out empty"
+            os.replace(piece, out)
+        return ""
+    finally:
+        for p in parts:
+            if os.path.exists(p):
+                os.remove(p)
+
+
+def cut_all(ffmpeg: str, src: str, wanted: list[tuple[float, float]], folder: str,
+            note: Callable[[str], None] = lambda text: None, check: Callable[[], None] = lambda: None) -> list[str]:
+    """Cut every clip, quickly by seeking when the file has a seek index, otherwise in one pass through it.
+    Returns the clip paths. Raises ClipTestError."""
+    os.makedirs(folder, exist_ok=True)
+    outs = [os.path.join(folder, f"clip{i}.mkv") for i in range(len(wanted))]
+    note(f"Cutting {len(wanted)} clips from the original (at " + ", ".join(_clock(a) for a, _ in wanted) + ")")
+    for i, (start, length) in enumerate(wanted):
+        try:
+            err = cut(ffmpeg, src, start, length, outs[i], check=check)
+        except _TimedOut:
+            note("This file has no seek index, so the rest of the clips are cut in one pass through it "
+                 f"(reading up to {_clock(wanted[-1][0] + wanted[-1][1])} of the file)")
+            err = cut_in_one_pass(ffmpeg, src, wanted[i:], outs[i:], check)
+            if err:
+                raise ClipTestError(f"couldn't cut the clips: {err}")
+            break
+        if err:
+            raise ClipTestError(f"couldn't cut a clip at {_clock(start)}: {err}")
+    return outs
 
 
 def handbrake_reference_command(hb: str, clip: str, out: str, ten_bit: bool) -> list[str]:
@@ -108,24 +194,28 @@ def count_frames(ffmpeg: str, path: str) -> int:
 def run(ffmpeg: str, src: str, info: dict, workdir: str, start_q: int, floor: float, encode: Encode,
         reference: Reference | None = None, search: bool = True,
         note: Callable[[str], None] = lambda text: None,
-        check: Callable[[], None] = lambda: None) -> dict[str, Any]:
+        check: Callable[[], None] = lambda: None, clips: list[str] | None = None) -> dict[str, Any]:
     """Test the settings on short clips. Returns passed, quality (the setting to use), tries, summary, report.
     Raises ClipTestError if the clips couldn't be made or scored (the caller then works as before).
-    check() is called between steps and may raise to stop (cancelled, worker quitting)."""
+    check() is called between steps and may raise to stop (cancelled, worker quitting).
+    clips: already cut (by the NAS, for a worker), in the order of points()."""
     os.makedirs(workdir, exist_ok=True)
-    clips: list[dict[str, Any]] = []
-    for i, (start, length) in enumerate(points(float(info.get("duration") or 0))):
+    wanted = points(float(info.get("duration") or 0))
+    paths = clips or cut_all(ffmpeg, src, wanted, workdir, note, check)
+    if len(paths) != len(wanted):
+        raise ClipTestError(f"expected {len(wanted)} clips, got {len(paths)}")
+    if reference:
+        note(f"Making lossless references of the clips with HandBrake's filters")
+    clips_: list[dict[str, Any]] = []
+    for i, ((start, _length), path) in enumerate(zip(wanted, paths)):
         check()
-        path = os.path.join(workdir, f"clip{i}.mkv")
-        err = cut(ffmpeg, src, start, length, path)
-        if err:
-            raise ClipTestError(f"couldn't cut a clip at {_clock(start)}: {err}")
         ref = path
         if reference:
             ref = os.path.join(workdir, f"clip{i}.reference.mkv")
             if not reference(path, ref):
                 raise ClipTestError(f"couldn't make the reference for the clip at {_clock(start)}")
-        clips.append({"at": start, "path": path, "ref": ref, "tries": [], "passed_at": None})
+        clips_.append({"at": start, "path": path, "ref": ref, "tries": [], "passed_at": None})
+    clips = clips_  # type: ignore[assignment]
     v = (info.get("video") or [{}])[0]
     note(f"Testing the settings on {len(clips)} short clips (at "
          + ", ".join(_clock(c["at"]) for c in clips) + ") before the full encode")
