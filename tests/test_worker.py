@@ -629,3 +629,41 @@ def test_handbrake_skips_deinterlacing_when_nothing_is_interlaced(setup, monkeyp
     assert seen and all("--decomb" not in c and "--comb-detect" not in c for c in seen), seen
     text = " | ".join(e["text"] for e in setup["client"].get(f"/api/jobs/{job['id']}/events").json())
     assert "No interlacing in the sampled frames" in text and "deinterlacing any frames" not in text, text
+
+
+@pytest.mark.skipif(not __import__("nativarr.handbrake", fromlist=["find"]).find(), reason="HandBrakeCLI not installed")
+@pytest.mark.skipif("libsvtav1" not in _encoders(), reason="no AV1 encoder in this ffmpeg")
+def test_fix_retries_once_when_the_encoder_overshoots(setup, monkeypatch):
+    """Beyblade on 0.9.3: NVENC made 1.04 Mbps of the 0.93 asked for, and the file came out 23% larger. The
+    worker now tries once more at a bitrate scaled by the overshoot."""
+    from nativarr import converter, db, handbrake, probe, scanner
+    src = setup["movies"] / "Beyblade (2001)" / "Beyblade - s01e02.mkv"
+    src.parent.mkdir(parents=True)
+    subprocess.run([converter.FFMPEG, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=24:duration=30",
+                    "-f", "lavfi", "-i", "sine=duration=30", "-vf", "noise=alls=18:allf=t",
+                    "-c:v", "libsvtav1", "-b:v", "400k", "-pix_fmt", "yuv420p10le", "-c:a", "aac", str(src)], check=True)
+    old = os.path.getsize(src)
+    real = handbrake.video_command
+    calls = []
+
+    def overshooting(*a, **k):  # the first encode gets 80% more than asked, like a sloppy hardware encoder
+        cmd = real(*a, **k)
+        if "--vb" in cmd:
+            calls.append(int(cmd[cmd.index("--vb") + 1]))
+            if len(calls) == 1:
+                cmd[cmd.index("--vb") + 1] = str(int(calls[0] * 1.8))
+        return cmd
+    monkeypatch.setattr(handbrake, "video_command", overshooting)
+    db.execute("DELETE FROM files")
+    scanner.run_scan()
+    converter.enqueue([db.one("SELECT id FROM files WHERE path LIKE '%s01e02%'")["id"]], "fix")
+    w = setup["worker"]
+    w.hb = handbrake.find()
+    job = _claim(w)
+    w.run_job(job)
+    j = _settled()
+    text = " | ".join(e["text"] for e in setup["client"].get(f"/api/jobs/{job['id']}/events").json())
+    assert len(calls) == 2 and calls[1] < calls[0], (calls, text)
+    assert "so trying once more at" in text, text
+    assert j["status"] == "done", (j, text)
+    assert os.path.getsize(src) <= old * 1.15 and probe.probe(str(src))["video"][0]["codec"] == "hevc"

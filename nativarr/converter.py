@@ -123,8 +123,10 @@ MIN_TARGET_BPP = 0.03  # never aim below this many bits per pixel per frame (kee
 
 
 # A playback fix re-encodes to HEVC for the device, not to save space: about the original's size, adjusted for how
-# efficient the source codec is compared with HEVC (AV1 and VP9 are better, so HEVC needs a little more).
-FIX_BITRATE_FACTOR = {"av1": 1.1, "vp9": 1.1, "hevc": 1.0, "h264": 0.85}
+# efficient the source codec is compared with HEVC. Never above the original: the 15% a fix may grow is left
+# for the encoder, since hardware encoders overshoot a bitrate target (Beyblade: +12%).
+FIX_BITRATE_FACTOR = {"av1": 1.0, "vp9": 1.0, "hevc": 1.0, "h264": 0.85}
+FIX_BITRATE_CAP = 1.0
 
 
 def source_video_bps(info: dict) -> float:
@@ -147,7 +149,7 @@ def fix_bitrate(info: dict, path: str | None = None) -> int | None:
     pixels = (v.get("width") or 0) * (v.get("height") or 0) * (v.get("fps") or 24)
     if pixels:
         target = max(target, pixels * MIN_TARGET_BPP)
-    return int(min(target, src * 1.12))  # stays inside the 15% growth a fix is allowed
+    return int(min(target, src * FIX_BITRATE_CAP))
 
 
 def size_budget(info: dict, fix: bool = False) -> dict | None:
