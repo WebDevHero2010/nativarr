@@ -12,7 +12,7 @@ import time
 from datetime import datetime
 from typing import Any
 
-from . import config, db, plex, probe, review, scanner
+from . import config, content, db, plex, probe, review, scanner
 from .probe import NO_WINDOW
 
 log = logging.getLogger("nativarr.convert")
@@ -145,10 +145,10 @@ def size_budget(info: dict, fix: bool = False) -> dict | None:
 
 
 def build_commands(src: str, dst: str, encoder: str, s: config.Settings, info: dict,
-                   fix: bool = False) -> list[list[str]]:
+                   fix: bool = False, tune: str | None = None) -> list[list[str]]:
     """Return one or more ffmpeg commands to try in order (hardware decode first, then fallbacks).
     fix=True: a playback fix, so the result must be plain 4:2:0 video and needn't be much smaller."""
-    attempts = _build_commands(src, dst, encoder, s, info, fix)
+    attempts = _build_commands(src, dst, encoder, s, info, fix, tune)
     if fix:
         # Frames decoded straight onto the GPU keep the source's color format (4:4:4, 12-bit), which is the
         # problem being fixed, so convert in software first.
@@ -158,7 +158,7 @@ def build_commands(src: str, dst: str, encoder: str, s: config.Settings, info: d
 
 
 def _build_commands(src: str, dst: str, encoder: str, s: config.Settings, info: dict,
-                    fix: bool) -> list[list[str]]:
+                    fix: bool, tune: str | None = None) -> list[list[str]]:
     is_mp4 = os.path.splitext(dst)[1].lower() in MP4_EXTS
     v = (info.get("video") or [{}])[0]
     ten_bit = (v.get("bit_depth") or 8) > 8
@@ -248,6 +248,8 @@ def _build_commands(src: str, dst: str, encoder: str, s: config.Settings, info: 
         enc = ["-c:v", "libx265", "-b:v", str(budget["target"]), "-preset", "medium", "-x265-params", x265]
     else:
         enc = ["-c:v", "libx265", "-crf", crf, "-preset", "medium", "-x265-params", x265]
+    if tune in ("animation", "grain"):
+        enc += ["-tune", tune]
     if ten_bit:
         enc += ["-pix_fmt", "yuv420p10le"]
     elif fix:
@@ -330,24 +332,29 @@ def set_paused(paused: bool) -> None:
     _wake.set()
 
 
-def in_window(s: config.Settings, now: datetime | None = None) -> bool:
-    if not s.schedule_enabled:
+def in_window(s: config.Settings, now: datetime | None = None, worker: bool = False) -> bool:
+    if worker and s.worker_schedule == "always":
+        return True
+    custom = worker and s.worker_schedule == "custom"
+    if not custom and not s.schedule_enabled:
         return True
     now = now or datetime.now()
     try:
-        start = datetime.strptime(s.schedule_start, "%H:%M").time()
-        end = datetime.strptime(s.schedule_end, "%H:%M").time()
+        start = datetime.strptime(s.worker_schedule_start if custom else s.schedule_start, "%H:%M").time()
+        end = datetime.strptime(s.worker_schedule_end if custom else s.schedule_end, "%H:%M").time()
     except ValueError:
         return True
     t = now.time()
     return start <= t < end if start < end else (t >= start or t < end)
 
 
-def _blocked(s: config.Settings, job: dict | None = None) -> str | None:
+def _blocked(s: config.Settings, job: dict | None = None, worker: bool = False) -> str | None:
     if state["paused"]:
         return "Paused"
     repair = bool(job and job.get("kind") == "repair")  # repairs are quick copies, so they skip the schedule
-    if not repair and not in_window(s):
+    if not repair and not in_window(s, worker=worker):
+        if worker and s.worker_schedule == "custom":
+            return f"Waiting for the worker hours ({s.worker_schedule_start}–{s.worker_schedule_end})"
         return f"Waiting for schedule ({s.schedule_start}–{s.schedule_end})"
     if s.pause_when_streaming and plex.configured(s) and plex.active_streams(s) > 0:
         return "Waiting: someone is watching Plex"
@@ -559,9 +566,24 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
     event(jid, f"Started on the NAS with {ENCODER_NAMES.get(encoder, encoder)}"
                + (f", level relabel to {level:g}" if level else ""))
     config.CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    tune = None
+    if not repair:
+        space = space_problem(src, os.path.getsize(src), s, temp_dir=str(config.CACHE_DIR))
+        if space:
+            return finish("failed", space)
+    if not repair and not fix:
+        kind_c = content.for_file(src, info, s)
+        blocked = content.blocks_conversion(kind_c)
+        if blocked:
+            db.execute("UPDATE files SET no_convert=1, savings=0 WHERE id=?", (job["file_id"],))
+            return finish("skipped", blocked)
+        adj = content.adjust(kind_c, s)
+        if adj["note"]:
+            event(jid, adj["note"])
+        s, tune = s.model_copy(update={"quality": adj["quality"]}), adj["tune"]
     if not repair and not fix and s.quality_check != "off" and not job.get("force"):
         try:
-            clip = clip_test_here(jid, src, info, encoder, s)
+            clip = clip_test_here(jid, src, info, encoder, s, tune)
         except _Stopped:
             return finish("cancelled")
         if clip:
@@ -578,7 +600,7 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
     tmp = str(config.CACHE_DIR / f"job-{jid}{ext}")
     err = "ffmpeg failed"
     ok = False
-    commands = repair_commands(src, tmp, info, level) if repair else build_commands(src, tmp, encoder, s, info, fix)
+    commands = repair_commands(src, tmp, info, level) if repair else build_commands(src, tmp, encoder, s, info, fix, tune)
     for cmd in commands:
         log.info("Encoding %s with %s", src, encoder)
         fps = float((info.get("video") or [{}])[0].get("fps") or 0)
@@ -607,6 +629,32 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
     finalize({**job, "relabel": level}, src, info, tmp, s, repair, finish)
 
 
+def _free(path: str) -> int | None:
+    try:
+        return shutil.disk_usage(path).free
+    except OSError:
+        return None
+
+
+def space_problem(src: str, size: int, s: config.Settings, staging_too: bool = False,
+                  temp_dir: str | None = None) -> str | None:
+    """Is there room for the encode? A clear message if not, before hours of work, instead of a failure at 90%.
+    Guesses the new file at 80% of the original (most come out well under); staging_too: a worker's result
+    and the NAS's remux of it sit next to the original for a moment, so about twice that."""
+    est = int(size * 0.8)
+    margin = max(0, int(s.min_free_gb or 0)) * 1024**3
+    checks = [(os.path.dirname(src), est * (2 if staging_too else 1))]
+    if temp_dir:
+        checks.append((temp_dir, est))
+    for folder, need in checks:
+        free = _free(folder)
+        if free is not None and free < need + margin:
+            return (f"Not enough free space in {folder}: {free / 1e9:.1f} GB free, about "
+                    f"{(need + margin) / 1e9:.1f} GB needed (the new file, plus the {s.min_free_gb} GB to keep free "
+                    "set in Settings). Free some space, or lower that setting, and queue it again.")
+    return None
+
+
 class _Stopped(Exception):
     pass
 
@@ -616,7 +664,8 @@ def clip_failed_message(summary: str) -> str:
             "If the original looks no better to you, use Convert anyway.")
 
 
-def clip_test_here(jid: int, src: str, info: dict, encoder: str, s: config.Settings) -> dict | None:
+def clip_test_here(jid: int, src: str, info: dict, encoder: str, s: config.Settings,
+                   tune: str | None = None) -> dict | None:
     """The clip test on the NAS, with the NAS's own ffmpeg settings. None if it couldn't run (the whole file
     is then checked afterwards, as before). Raises _Stopped if the job was cancelled meanwhile."""
     from . import cliptest
@@ -625,7 +674,7 @@ def clip_test_here(jid: int, src: str, info: dict, encoder: str, s: config.Setti
 
     def encode(clip: str, out: str, q: int) -> tuple[bool, str, tuple[int, int]]:
         last = "ffmpeg failed"
-        for cmd in build_commands(clip, out, encoder, s.model_copy(update={"quality": q}), info, False):
+        for cmd in build_commands(clip, out, encoder, s.model_copy(update={"quality": q}), info, False, tune):
             try:
                 r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
                                    timeout=1800, creationflags=NO_WINDOW)
@@ -871,14 +920,58 @@ def replace_original(src: str, tmp: str, s: config.Settings, staged: bool = Fals
         os.chown(staging, st.st_uid, st.st_gid)
     except OSError:
         pass  # best effort; not allowed when running as a normal user
-    if s.backup_dir:
-        os.makedirs(s.backup_dir, exist_ok=True)
-        shutil.copy2(src, os.path.join(s.backup_dir, os.path.basename(src)))
+    backup = backup_original(src, s) if s.backup_dir else None
     os.replace(staging, final)
+    if backup:
+        try:
+            os.utime(backup)  # the clock for "delete backups after N days" starts now
+        except OSError:
+            pass
     if final != src:
         os.remove(src)
     _cleanup(tmp)
     return final
+
+
+def backup_original(src: str, s: config.Settings) -> str:
+    """Keep the original in the backup folder, under its show or movie folder's name. On the same disk it's a
+    hard link (instant, no extra space until the original is replaced); elsewhere, a copy."""
+    folder = os.path.join(s.backup_dir, os.path.basename(os.path.dirname(src)) or "files")
+    os.makedirs(folder, exist_ok=True)
+    dest = os.path.join(folder, os.path.basename(src))
+    if os.path.exists(dest):
+        stem, ext = os.path.splitext(dest)
+        dest = f"{stem} ({datetime.now():%Y-%m-%d %H%M%S}){ext}"
+    try:
+        os.link(src, dest)
+    except OSError:
+        shutil.copy2(src, dest)
+    return dest
+
+
+def clean_backups(s: config.Settings, now: float | None = None) -> int:
+    """Delete backups older than backup_days. Returns how many were deleted."""
+    if not s.backup_dir or not s.backup_days or not os.path.isdir(s.backup_dir):
+        return 0
+    cutoff = (now or time.time()) - s.backup_days * 86400
+    gone = 0
+    for root, dirs, files in os.walk(s.backup_dir, topdown=False):
+        for name in files:
+            p = os.path.join(root, name)
+            try:
+                if os.path.getmtime(p) < cutoff:
+                    os.remove(p)
+                    gone += 1
+            except OSError:
+                pass
+        if root != s.backup_dir and not os.listdir(root):
+            try:
+                os.rmdir(root)
+            except OSError:
+                pass
+    if gone:
+        log.info("Deleted %d backup(s) older than %d days", gone, s.backup_days)
+    return gone
 
 
 def _cleanup(path: str) -> None:

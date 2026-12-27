@@ -296,6 +296,14 @@ class Worker:
         encoder = converter.choose_encoder(settings)
         temp = self.cfg.temp_folder()
         temp.mkdir(parents=True, exist_ok=True)
+        try:
+            free = shutil.disk_usage(str(temp)).free
+        except OSError:
+            free = None
+        need = int(os.path.getsize(src) * 0.8) + int(job.get("min_free_gb") or 0) * 1024**3
+        if free is not None and free < need:
+            return self._fail(jid, f"Not enough free space on this computer for the encode ({temp}): "
+                                   f"{free / 1e9:.1f} GB free, about {need / 1e9:.1f} GB needed")
         ext = converter.output_ext(src)
         tmp = temp / f"job-{jid}{ext}"
         need = int(info.get("size") or os.path.getsize(src))
@@ -313,7 +321,7 @@ class Worker:
             fix = job.get("kind") == "fix"
             send_video = False
             clip = None  # the clip test's result, when the settings were tested on short clips first
-            ct = job.get("clip_test") or {}  # sent by Nativarr 0.8.5+ on the NAS
+            ct = {**(job.get("clip_test") or {}), "tune": job.get("tune")} if job.get("clip_test") else {}  # 0.8.5+ NAS
             if self.hb and ct and ct.get("mode") != "off" and not ct.get("force") and not fix:
                 try:
                     clip = self._clip_test(src, jid, encoder, settings, info, ct)
@@ -346,9 +354,11 @@ class Worker:
                 # disk), so only the new video crosses the network.
                 send_video = _version(self.server_version) >= (0, 8, 3)
                 ok, used, deint = self._with_handbrake(src, video_only, tmp, jid, encoder, settings, info,
-                                                       remux_here=not send_video)
+                                                       remux_here=not send_video, tune=job.get("tune"),
+                                                       stereo_mode=job.get("stereo_mode"))
                 send_video = send_video and ok
-            for cmd in ([] if ok else converter.build_commands(src, str(tmp), encoder, settings, info, fix)):
+            for cmd in ([] if ok else converter.build_commands(src, str(tmp), encoder, settings, info, fix,
+                                                               job.get("tune"))):
                 code, err = self._encode(cmd, jid, info, encoder)
                 if code == 0:
                     ok = True
@@ -417,7 +427,7 @@ class Worker:
                                   timeout=1800, creationflags=probe.NO_WINDOW)
 
         def encode(clip: str, out: str, q: int) -> tuple[bool, str, tuple[int, int]]:
-            r = hb_run(handbrake.video_command(self.hb, clip, out, hb_enc, q))  # type: ignore[arg-type]
+            r = hb_run(handbrake.video_command(self.hb, clip, out, hb_enc, q, ct.get("tune")))  # type: ignore[arg-type]
             return r.returncode == 0, (r.stderr.strip().splitlines() or [""])[-1][:300], handbrake.deinterlaced(r.stderr)
 
         def reference(clip: str, out: str) -> bool:
@@ -468,14 +478,15 @@ class Worker:
             time.sleep(REPORT_EVERY)
 
     def _with_handbrake(self, src: str, video_only: Path, out: Path, jid: int, encoder: str,
-                        settings: config.Settings, info: dict,
-                        remux_here: bool = True) -> tuple[bool, str, tuple[int, int]]:
+                        settings: config.Settings, info: dict, remux_here: bool = True,
+                        tune: str | None = None, stereo_mode: str | None = None) -> tuple[bool, str, tuple[int, int]]:
         """Encode the video with HandBrake, then put the original's other tracks back with ffmpeg.
         Returns (worked, encoder label, (frames deinterlaced, total frames))."""
         hb_enc = handbrake.encoder_for(encoder, info)
         used = handbrake.label(hb_enc)
         self._note(jid, f"Encoding the video with {used}, deinterlacing any frames that show combing")
-        cmd = handbrake.video_command(self.hb, src, str(video_only), hb_enc, settings.quality)  # type: ignore[arg-type]
+        cmd = handbrake.video_command(self.hb, src, str(video_only), hb_enc, settings.quality,  # type: ignore[arg-type]
+                                      tune)
         code, err, log_text = self._run_handbrake(cmd, jid, used, info)
         if code != 0 or not video_only.exists():
             self._note(jid, f"HandBrake couldn't encode it ({err}); using ffmpeg instead", "warning")
@@ -489,7 +500,8 @@ class Worker:
         # take many minutes on a big file, so keep reporting meanwhile (or the NAS thinks this worker is gone).
         self._set("working", "Putting the original audio and subtitles back", progress=ENCODE_SHARE - 3)
         with self._heartbeat(jid, ENCODE_SHARE - 3, "Putting the original audio and subtitles back", used):
-            r = subprocess.run(handbrake.remux_command(converter.FFMPEG, str(video_only), src, str(out)),
+            r = subprocess.run(handbrake.remux_command(converter.FFMPEG, str(video_only), src, str(out),
+                                                       stereo_mode),
                                stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
                                creationflags=probe.NO_WINDOW)
         self._remove(str(video_only))

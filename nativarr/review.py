@@ -157,7 +157,8 @@ def pending_jobs() -> list[dict[str, Any]]:
 
 
 def items() -> list[dict[str, Any]]:
-    return [_item(j) for j in pending_jobs()]
+    backup = bool(config.load().backup_dir)
+    return [{**_item(j), "backup": backup} for j in pending_jobs()]
 
 
 def count() -> int:

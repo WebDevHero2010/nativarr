@@ -55,23 +55,28 @@ def label(hb_encoder: str) -> str:
     return f"HandBrake ({NAMES.get(base, base)})"
 
 
-def video_command(hb: str, src: str, out: str, hb_encoder: str, quality: int) -> list[str]:
-    """Encode the first video track only, at the source's size and frame timing, deinterlacing combed frames."""
+def video_command(hb: str, src: str, out: str, hb_encoder: str, quality: int, tune: str | None = None) -> list[str]:
+    """Encode the first video track only, at the source's size and frame timing, deinterlacing combed frames.
+    tune='animation' uses x265's animation tuning (the hardware encoders have none)."""
     family = hb_encoder.split("_")[0]
+    extra = ["--encoder-tune", tune] if tune and family == "x265" else []
     return [hb, "-i", src, "-t", "1", "-o", out,  # -t 1: the first (only) title, not a time limit
             "--format", "av_mkv",
-            "-e", hb_encoder, "-q", str(quality), "--encoder-preset", PRESETS.get(family, "medium"),
+            "-e", hb_encoder, "-q", str(quality), "--encoder-preset", PRESETS.get(family, "medium"), *extra,
             "--audio", "none", "--subtitle", "none", "--no-markers",
             "--crop-mode", "none", "--auto-anamorphic",   # never crop or resize
             "--comb-detect", "--decomb",                  # deinterlace only frames that show combing
             "--vfr"]                                      # keep the source's frame timing
 
 
-def remux_command(ffmpeg: str, video: str, src: str, dst: str) -> list[str]:
-    """The new video with the original's audio, subtitles, fonts, chapters and metadata, all copied as is."""
+def remux_command(ffmpeg: str, video: str, src: str, dst: str, stereo_mode: str | None = None) -> list[str]:
+    """The new video with the original's audio, subtitles, fonts, chapters and metadata, all copied as is.
+    stereo_mode: the original's MKV 3D flag (left_right, top_bottom...), put back on the new video."""
     is_mp4 = os.path.splitext(dst)[1].lower() in (".mp4", ".m4v", ".mov")
     maps = ["-map", "0:v:0", "-map", "1:a?", "-map", "1:s?"] + ([] if is_mp4 else ["-map", "1:t?"])
     extra = ["-tag:v", "hvc1", "-movflags", "+faststart"] if is_mp4 else []
+    if stereo_mode and not is_mp4:
+        extra += ["-metadata:s:v:0", f"stereo_mode={stereo_mode}"]
     return [ffmpeg, "-hide_banner", "-nostdin", "-y", "-v", "error", "-i", video, "-i", src, *maps, "-c", "copy",
             "-map_metadata", "1", "-map_chapters", "1", *extra, dst]
 

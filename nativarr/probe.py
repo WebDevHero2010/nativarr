@@ -129,6 +129,27 @@ def chroma(pix_fmt: str | None) -> str:
     return "4:4:4" if "444" in p else "4:2:2" if "422" in p else "4:2:0"
 
 
+STEREO_MODES = {"left_right": "sbs", "right_left": "sbs", "top_bottom": "ou", "bottom_top": "ou",
+                "block_lr": "mvc", "block_rl": "mvc", "row_interleaved_lr": "rows", "col_interleaved_lr": "cols",
+                "checkerboard_lr": "checkerboard"}
+
+
+def _stereo(s: dict) -> str | None:
+    """3D: 'sbs' (side by side), 'ou' (over-under), 'mvc' (3D Blu-ray: a second view in the stream), others,
+    or None for 2D. From the MKV's StereoMode, the stream's 3D side data, or an MVC profile."""
+    mode = ((s.get("tags") or {}).get("stereo_mode") or "").lower()
+    if mode in STEREO_MODES:
+        return STEREO_MODES[mode]
+    for sd in s.get("side_data_list") or []:
+        if "stereo" in (sd.get("side_data_type") or "").lower():
+            kind = (sd.get("type") or "").lower()
+            return "ou" if "top" in kind else "sbs" if "side" in kind else "3d"
+    profile = (s.get("profile") or "").lower()
+    if "stereo high" in profile or "multiview" in profile:
+        return "mvc"
+    return None
+
+
 def _lang(s: dict) -> str:
     return (s.get("tags") or {}).get("language", "und")
 
@@ -157,6 +178,8 @@ def normalize(raw: dict[str, Any]) -> dict[str, Any]:
                 "bitrate": _int(s.get("bit_rate")) or _int((s.get("tags") or {}).get("BPS")),
                 "hdr": hdr,
                 "dv_profile": dv,
+                "stereo": _stereo(s),
+                "stereo_mode": (s.get("tags") or {}).get("stereo_mode"),  # the MKV's own 3D flag, kept as is
             })
         elif kind == "audio":
             audio.append({

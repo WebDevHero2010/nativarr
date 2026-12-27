@@ -18,6 +18,8 @@ Nativarr is a free, open-source, self-hosted app (MIT license) that runs in Dock
 - **Catches new downloads.** New files are checked within minutes, or right away when Sonarr or Radarr say they imported something. Turn on **Fix new files on their own** to have lossless fixes applied before you ever press Play.
 - **Renames files the Plex way**, using Plex's own match (or the file name if Plex isn't connected). You approve every rename, subtitles move with the video, and renames can be undone one at a time or a whole batch at once. Plex rescans only the folders that changed.
 - **Can hand conversions to a faster PC.** A remote worker (a Windows app, or Docker on Linux) converts on that computer's graphics card and sends the result back. The NAS still checks every file before it replaces anything.
+- **Suits the encode to the picture.** From Plex's genres and year (or the library and file names), it tells **digital animation** (x265's animation tuning and a smaller file), **classic hand-drawn animation shot on film** (grain tuning, so the grain over the drawings isn't smeared) and **live action** apart. Set a library or a single file by hand when it guesses wrong. **3D** side-by-side and over-under files keep their shape and 3D flag; 3D Blu-ray rips (MVC) are left alone, since HEVC can't keep their second view.
+- **Asks you when it isn't sure.** Conversions the picture check couldn't settle go to the **Review** page with a grade for each sample, screenshots, a plain-language reason (including "likely a false alarm" when the frames just didn't line up), and **Watch in VLC**, which plays the new file and then the original from the flagged moment. **Notifications** (Discord, ntfy push to your phone, or email) tell you when something needs you, fails, or the queue is done.
 - **Helps you deal with unreadable files** (usually interrupted downloads): it explains the problem in plain language and lets you ignore or delete them.
 
 Developed and tested on a Synology DS918+ with an NVIDIA Shield TV Pro (2019).
@@ -67,7 +69,9 @@ Device profiles are plain JSON. To add your own device, copy `nativarr/profiles/
 2. The new file is checked: it must be readable, contain HEVC video, be the same length (within 1%), and keep every audio and subtitle track.
 3. It must be at least 20% smaller (adjustable). If not, the original is kept and Nativarr stops suggesting that file.
 4. **Quality check, before the encode:** following the approach of [ab-av1](https://github.com/alexheretic/ab-av1), Nativarr first cuts three 8-second clips (from 20%, 50% and 80% of the way through), encodes each clip with the settings the full file would get, and scores it against its own source clip using VMAF, Netflix's measure of how different video looks to people (the Docker image and the Windows worker include it; other installs fall back to SSIM). Both sides come from the same clip, so there are no frames to line up. With HandBrake, the reference is the clip run through HandBrake's own filters and saved losslessly, so deinterlacing isn't counted as damage. If a clip scores below the threshold (VMAF 85 by default; 93+ looks identical), it's tried again at a better quality, a few steps at most, and the full file uses the lowest setting at which every clip passed. If no setting passes, the original is kept, within minutes rather than after a full encode, and **Convert anyway** is offered. The timeline shows each clip's score, with a **Copy details** button. You can switch the check to report-only or off in Settings.
-5. Only then is the original replaced, atomically, in the same folder. Set a **backup folder** in Settings if you want to keep originals.
+5. Only then is the original replaced, atomically, in the same folder. Set a **backup folder** in Settings (**Suggest one** picks a hidden folder next to your libraries) to keep originals: on the same disk the original is moved there instantly with a hard link instead of copied, and backups are deleted after 14 days (adjustable).
+
+Before an encode starts, Nativarr checks there's room for the new file on every disk it writes to (the cache, the media folder, and a worker's own disk), keeping 5 GB free by default, so a full disk fails right away instead of at 90%.
 
 Conversions run during the hours you choose (1–7 AM by default). The Convert page shows progress, speed and time left. A conversion freezes while someone is watching Plex, or when you click **Pause**, and carries on from the same point afterwards. If the container restarts, an unfinished conversion starts over.
 
@@ -177,7 +181,9 @@ How it behaves:
 
 - Workers take **conversions** only. Repairs are quick copies, so the NAS does them itself.
 - While a worker is online, the NAS leaves conversions to it. To have both convert at once, tick **Keep converting here too** on the Convert page.
-- Each job is lent to a worker for 3 minutes at a time and renewed while the worker reports progress. If the worker disappears (laptop closed, Wi-Fi dropped), the job goes back in the queue. Closing the worker app hands its job back right away.
+- Workers convert during the same hours as the NAS by default. **Settings → When remote workers may convert** lets them run any time, or in their own hours (a laptop overnight, say).
+- When a worker is older than the NAS, its card shows **Update available** with a link to the new Setup.
+- Each job is lent to a worker for 10 minutes at a time and renewed while the worker reports progress. If the worker disappears (laptop closed, Wi-Fi dropped), the job goes back in the queue. Closing the worker app hands its job back right away.
 - Pause or remove a worker from the Convert page. **Pause** and **Cancel** on the NAS reach the worker within a few seconds.
 - The worker never picks files: the NAS hands out jobs only from your libraries, and decides where the result goes.
 
@@ -248,6 +254,7 @@ Everything else is set on the Settings page and saved to `/config/settings.json`
 Nativarr has no accounts, analytics or telemetry. It only connects to:
 
 - **Your Plex server**, if you connect it, using the token you enter. The token is stored in `/config/settings.json` and never shown again in the web page.
+- **Discord, an ntfy server or your mail server**, only if you set up notifications, to send the messages you chose. The Discord webhook and the mail password are never shown again in the web page.
 - **Your remote workers**, if you add any. They sign in with the worker token from the Convert page; anyone with that token can send files for Nativarr to check and swap in, so keep it private and click **New token** if it leaks.
 - **GitHub**, every 6 hours, to read the latest version number from this repository. Nothing about you or your library is sent. Turn it off with **Settings → Check GitHub for new versions**.
 
@@ -261,8 +268,7 @@ This project was called **Directarr** before version 0.3.0. To upgrade, change t
 - Quick fixes without a full re-encode: add an AC3 track next to DTS/TrueHD, convert PGS subtitles to SRT for players that can't show them, remux AVI to MKV
 - Duplicate finder
 - Remove unwanted audio and subtitle tracks without re-encoding
-- Worker hours and per-worker limits; a Mac worker using Apple's hardware encoder
-- Optional notifications outside the app (Discord, Apprise)
+- Per-worker limits; a Mac worker using Apple's hardware encoder
 - Stats page: space saved over time, fixes applied, transcodes avoided
 
 ## Contributing

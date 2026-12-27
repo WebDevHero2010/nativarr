@@ -262,8 +262,16 @@ def scheduler_loop() -> None:
     """Rescan on an interval, and look for new downloads every few minutes or when Sonarr/Radarr say so."""
     last_scan = 0.0  # scan once at startup, as before
     last_new = 0.0
+    last_clean = 0.0
     while True:
         s = config.load()
+        if time.time() - last_clean > 3600:
+            last_clean = time.time()
+            from . import converter
+            try:
+                converter.clean_backups(s)
+            except OSError as e:
+                log.warning("Cleaning old backups failed: %s", e)
         if s.scan_interval_hours > 0 and time.time() - last_scan > s.scan_interval_hours * 3600:
             last_scan = time.time()
             run_scan()
