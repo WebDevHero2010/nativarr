@@ -9,10 +9,12 @@ Run from a shell:  python -m nativarr.worker --server http://192.168.1.81:8484 -
 from __future__ import annotations
 
 import argparse
-import re
+import base64
+import glob
 import json
 import logging
 import os
+import re
 import platform
 import shutil
 import socket
@@ -319,9 +321,23 @@ class Worker:
                     self._note(jid, f"The clip test couldn't run ({e}); the NAS will check the whole file "
                                     "afterwards instead", "warning")
                 if clip and not clip["passed"] and ct.get("mode") == "keep":
-                    result = self._retry(lambda: self.server.call("clip-failed", job_id=jid,
-                                                                  summary=clip["summary"]))
+                    shots = {}
+                    for n, path in (clip.get("pictures") or {}).items():
+                        try:
+                            with open(path, "rb") as fh:
+                                shots[str(n)] = base64.b64encode(fh.read()).decode()
+                        except OSError:
+                            pass
+                    result = self._retry(lambda: self.server.call(
+                        "clip-failed", job_id=jid, summary=clip["summary"], pictures=shots,
+                        data={k: clip[k] for k in ("method", "tried", "quality", "clips")}))
                     self._set("idle", f"{name}: {result.get('message', 'kept the original')}", progress=None)
+                for leftover in glob.glob(os.path.join(str(self.cfg.temp_folder()), f"job-{jid}-clip*.jpg")):
+                    try:
+                        os.remove(leftover)  # the clip pictures, sent or not needed
+                    except OSError:
+                        pass
+                if clip and not clip["passed"] and ct.get("mode") == "keep":
                     return
                 if clip:
                     settings = settings.model_copy(update={"quality": clip["quality"]})
@@ -415,9 +431,10 @@ class Worker:
         try:
             with self._heartbeat(jid, 0, "Testing the settings on short clips", used):
                 ready = self._clips_from_nas(jid, check) if ct.get("nas_cuts") else None
+                shots = os.path.join(str(self.cfg.temp_folder()), f"job-{jid}-clip{{n}}.jpg")
                 result = cliptest.run(converter.FFMPEG, src, info, work, settings.quality, float(ct.get("min") or 85),
                                       encode, reference, search=True, note=lambda text: self._note(jid, text),
-                                      check=check, clips=ready)
+                                      check=check, clips=ready, pictures=shots)
         except subprocess.TimeoutExpired as e:
             raise cliptest.ClipTestError(f"a clip took too long ({e})") from e
         finally:

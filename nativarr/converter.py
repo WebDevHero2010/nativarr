@@ -12,7 +12,7 @@ import time
 from datetime import datetime
 from typing import Any
 
-from . import config, db, plex, probe, scanner
+from . import config, db, plex, probe, review, scanner
 from .probe import NO_WINDOW
 
 log = logging.getLogger("nativarr.convert")
@@ -645,8 +645,10 @@ def clip_test_here(jid: int, src: str, info: dict, encoder: str, s: config.Setti
     db.execute("UPDATE jobs SET message=? WHERE id=?", ("Testing the settings on short clips", jid))
     work = cliptest.workdir_for(config.CACHE_DIR, jid)
     try:
+
         r = cliptest.run(FFMPEG, src, info, work, s.quality, s.quality_min, encode, None, search=searchable,
-                         note=lambda text: event(jid, text), check=check)
+                         note=lambda text: event(jid, text), check=check,
+                         pictures=review.picture_path(jid, 0).replace("-s0.jpg", "-s{n}.jpg"))
     except cliptest.ClipTestError as e:
         event(jid, f"The clip test couldn't run ({e}); the whole file will be checked afterwards instead", "warning")
         return None
@@ -654,6 +656,8 @@ def clip_test_here(jid: int, src: str, info: dict, encoder: str, s: config.Setti
         shutil.rmtree(work, ignore_errors=True)
     event(jid, r["summary"], "info" if r["passed"] else "warning")
     event(jid, r["report"], "detail")
+    if not r["passed"]:
+        review.save(jid, review.clip_data(r, s.quality_min, r.get("pictures") or {}))
     return r
 
 
@@ -674,6 +678,7 @@ def convert_anyway(jid: int) -> int:
     if not j:
         return 0
     db.execute("UPDATE files SET no_convert=0 WHERE id=?", (j["file_id"],))
+    db.execute("UPDATE jobs SET reviewed=1 WHERE id=?", (jid,))
     return enqueue([j["file_id"]], "convert", force=True)
 
 
@@ -705,7 +710,8 @@ def use_kept(jid: int) -> None:
         raise ValueError("The original isn't there anymore")
     info = probe.probe(src)
     kept = j["review_path"]
-    db.execute("UPDATE jobs SET status='running', message='Using the kept file', review_path=NULL WHERE id=?", (jid,))
+    db.execute("UPDATE jobs SET status='running', message='Using the kept file', review_path=NULL, reviewed=1 "
+               "WHERE id=?", (jid,))
     event(jid, "Using the kept file instead of the original, as asked (the picture check is skipped this time)")
     s = config.load()
 
@@ -722,8 +728,8 @@ def discard_kept(jid: int) -> None:
     j = db.one("SELECT review_path FROM jobs WHERE id=?", (jid,))
     if j and j.get("review_path"):
         _cleanup(j["review_path"])
-        db.execute("UPDATE jobs SET review_path=NULL WHERE id=?", (jid,))
-        event(jid, "Discarded the kept file")
+        db.execute("UPDATE jobs SET review_path=NULL, reviewed=1 WHERE id=?", (jid,))
+        event(jid, "Discarded the kept file; the original stays")
 
 
 def finalize(job: dict[str, Any], src: str, info: dict, produced: str, s: config.Settings, repair: bool,
@@ -761,8 +767,10 @@ def finalize(job: dict[str, Any], src: str, info: dict, produced: str, s: config
         ref_filter = quality.DEINTERLACE if deint and deint * 50 >= max(1, int(job.get("frames") or 0)) else ""
         if ref_filter:
             event(jid, "The encode was deinterlaced, so the original is deinterlaced the same way for the comparison")
+
         q = quality.compare(FFMPEG, src, produced, info, str(pictures / f"job-{jid}.jpg"), ref_filter,
-                            s.quality_min)
+                            s.quality_min, review.picture_path(jid, 0).replace("-s0.jpg", "-s{n}.jpg")
+                            if s.quality_check == "keep" else None)
         if not q:
             event(jid, "The picture quality couldn't be measured, so the check was skipped", "warning")
         if q:
@@ -773,8 +781,10 @@ def finalize(job: dict[str, Any], src: str, info: dict, produced: str, s: config
             db.execute("UPDATE jobs SET quality=? WHERE id=?", (f"{q['label']} ({q['detail']})", jid))
             if s.quality_check == "keep" and not quality.passes(q, s.quality_min):
                 kept = _keep_for_review(jid, src, produced)
+                review.save(jid, review.whole_file_data(q, s.quality_min, q.get("pictures") or {}))
                 if kept:
-                    event(jid, "Kept the new file for review: if it looks fine to you, use it anyway")
+                    event(jid, "Kept the new file for review: see the Review page, where you can watch it in VLC "
+                               "and use it anyway if it looks fine")
                 if not fix:
                     db.execute("UPDATE files SET no_convert=1, savings=0 WHERE id=?", (job["file_id"],))
                     scanner.reanalyze_all()

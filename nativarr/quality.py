@@ -243,7 +243,7 @@ def snapshot(ffmpeg: str, original: str, converted: str, start: float, ref_start
 
 
 def compare(ffmpeg: str, original: str, converted: str, info: dict, picture: str | None = None,
-            ref_filter: str = "", floor: float = 85) -> dict | None:
+            ref_filter: str = "", floor: float = 85, sample_pictures: str | None = None) -> dict | None:
     """Score the converted file against the original. None if it couldn't be measured.
     Uses NATIVARR_QUALITY_FFMPEG (the Docker image's VMAF-capable build) when it's there."""
     ffmpeg = scoring_ffmpeg(ffmpeg)
@@ -299,12 +299,22 @@ def compare(ffmpeg: str, original: str, converted: str, info: dict, picture: str
         frame = low_at if isinstance(low_at, int) and 0 <= low_at < n else n // 2
         diag[i]["picture_frame"] = frame
         picture_ok = snapshot(ffmpeg, original, converted, start, ref_start, skip, frame, fps, picture)
+    pictures: dict[int, str] = {}
+    if sample_pictures and min(scores) < (floor if kind == "vmaf" else ssim_floor(floor)):
+        # Failing: a picture of every sample for the Review page (sample_pictures has a {n} for the number).
+        for i, (start, ref_start, skip, n) in enumerate(where):
+            low_at = diag[i].get("_low_at")
+            frame = low_at if isinstance(low_at, int) and 0 <= low_at < n else n // 2
+            diag[i]["picture_frame"] = frame
+            out = sample_pictures.format(n=i)
+            if snapshot(ffmpeg, original, converted, start, ref_start, skip, frame, fps, out):
+                pictures[i] = out
     for d in diag:
         d.pop("_low_at", None)
     return {"method": kind, "score": round(avg, 4), "worst": round(worst, 4),
             "label": f"{'VMAF' if kind == 'vmaf' else 'SSIM'} {fmt(avg)}", "samples": len(scores),
             "each": [round(x, 4) for x in scores], "offsets": offsets, "drifts": drifts,
-            "picture": picture if picture_ok else None, "diagnostics": diag,
+            "picture": picture if picture_ok else None, "diagnostics": diag, "fps": fps, "pictures": pictures,
             "report": report(kind, info, diag, ref_filter, frame_floor),
             "detail": "samples " + ", ".join(fmt(x) for x in scores) + note}
 

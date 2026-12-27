@@ -194,11 +194,14 @@ def count_frames(ffmpeg: str, path: str) -> int:
 def run(ffmpeg: str, src: str, info: dict, workdir: str, start_q: int, floor: float, encode: Encode,
         reference: Reference | None = None, search: bool = True,
         note: Callable[[str], None] = lambda text: None,
-        check: Callable[[], None] = lambda: None, clips: list[str] | None = None) -> dict[str, Any]:
+        check: Callable[[], None] = lambda: None, clips: list[str] | None = None,
+        pictures: str | None = None) -> dict[str, Any]:
     """Test the settings on short clips. Returns passed, quality (the setting to use), tries, summary, report.
     Raises ClipTestError if the clips couldn't be made or scored (the caller then works as before).
     check() is called between steps and may raise to stop (cancelled, worker quitting).
-    clips: already cut (by the NAS, for a worker), in the order of points()."""
+    clips: already cut (by the NAS, for a worker), in the order of points().
+    pictures: a path with {n}: each clip's worst frame (encoded next to reference) is saved there if the
+    test fails, for the Review page."""
     os.makedirs(workdir, exist_ok=True)
     wanted = points(float(info.get("duration") or 0))
     paths = clips or cut_all(ffmpeg, src, wanted, workdir, note, check)
@@ -216,11 +219,11 @@ def run(ffmpeg: str, src: str, info: dict, workdir: str, start_q: int, floor: fl
                 raise ClipTestError(f"couldn't make the reference for the clip at {_clock(start)}")
         clips_.append({"at": start, "path": path, "ref": ref, "tries": [], "passed_at": None})
     clips = clips_  # type: ignore[assignment]
-    v = (info.get("video") or [{}])[0]
     note(f"Testing the settings on {len(clips)} short clips (at "
          + ", ".join(_clock(c["at"]) for c in clips) + ") before the full encode")
 
     q, tried, method = int(start_q), [], "vmaf"
+    v = (info.get("video") or [{}])[0]
     while True:
         check()
         tried.append(q)
@@ -239,6 +242,14 @@ def run(ffmpeg: str, src: str, info: dict, workdir: str, start_q: int, floor: fl
             c["tries"].append(s)
             if s["passed"]:
                 c["passed_at"] = q
+            elif pictures:  # overwritten by later tries, so it ends up showing the best quality tried
+                sp = s.get("spread") or {}
+                fps = float(v.get("fps") or 24)
+                frame = sp.get("min_at") if isinstance(sp.get("min_at"), int) else 0
+                c["worst_at"] = c["at"] + frame / fps
+                os.makedirs(os.path.dirname(pictures.format(n=n)) or ".", exist_ok=True)
+                if quality.snapshot(ffmpeg, c["ref"], out, 0.0, 0.0, 0, frame, fps, pictures.format(n=n)):
+                    c["picture"] = pictures.format(n=n)
             _remove(out)
         failing = [c for c in clips if c["passed_at"] is None]
         if not failing:
@@ -264,6 +275,9 @@ def run(ffmpeg: str, src: str, info: dict, workdir: str, start_q: int, floor: fl
                    + ", ".join(fmt(x) for x in final) + (f"; tried {', '.join(map(str, tried))}" if len(tried) > 1 else ""))
     result = {"passed": passed, "quality": q, "tried": tried, "method": method,
               "worst": min(final), "scores": final, "summary": summary,
+              "clips": [{"at": c["at"], "score": c["tries"][-1]["score"], "worst_at": c.get("worst_at", c["at"]),
+                         "tries": [[t["q"], round(t["score"], 4)] for t in c["tries"]]} for c in clips],
+              "pictures": {i: c["picture"] for i, c in enumerate(clips) if c.get("picture") and not passed},
               "report": _report(method, v, clips, floor, reference is not None)}
     shutil.rmtree(workdir, ignore_errors=True)
     return result
