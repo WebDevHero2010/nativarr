@@ -61,6 +61,7 @@ class WorkerConfig:
     temp_dir: str = ""            # empty: a folder in the user's temp directory
     pause_on_battery: bool = True
     start_with_windows: bool = True
+    auto_update: bool = True      # Windows app: install the NAS's version by itself when it's newer
 
     @classmethod
     def load(cls, path: Path) -> "WorkerConfig":
