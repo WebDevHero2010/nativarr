@@ -122,6 +122,34 @@ def output_ext(src: str) -> str:
 MIN_TARGET_BPP = 0.03  # never aim below this many bits per pixel per frame (keeps lean sources watchable)
 
 
+# A playback fix re-encodes to HEVC for the device, not to save space: about the original's size, adjusted for how
+# efficient the source codec is compared with HEVC (AV1 and VP9 are better, so HEVC needs a little more).
+FIX_BITRATE_FACTOR = {"av1": 1.1, "vp9": 1.1, "hevc": 1.0, "h264": 0.85}
+
+
+def source_video_bps(info: dict) -> float:
+    v = (info.get("video") or [{}])[0]
+    duration = info.get("duration") or 0
+    audio = sum(a.get("bitrate") or 0 for a in info.get("audio") or [])
+    total = info.get("bitrate") or (info.get("size", 0) * 8 / duration if duration else 0)
+    return v.get("bitrate") or (total - audio if total > audio else total * 0.85)
+
+
+def fix_bitrate(info: dict, path: str | None = None) -> int | None:
+    """Bits/s for a playback fix: near the source's video bitrate, never so low the picture falls apart.
+    path: measure the video's bitrate from the file when it doesn't record it (estimating from the whole file
+    would count the audio as video: Beyblade)."""
+    v = (info.get("video") or [{}])[0]
+    src = v.get("bitrate") or (probe.measure_video_bitrate(path) if path else None) or source_video_bps(info)
+    if not src or src < 100_000:
+        return None
+    target = src * FIX_BITRATE_FACTOR.get(v.get("codec") or "", 0.8)
+    pixels = (v.get("width") or 0) * (v.get("height") or 0) * (v.get("fps") or 24)
+    if pixels:
+        target = max(target, pixels * MIN_TARGET_BPP)
+    return int(min(target, src * 1.12))  # stays inside the 15% growth a fix is allowed
+
+
 def size_budget(info: dict, fix: bool = False) -> dict | None:
     """Bitrates (bits/s) that keep the converted video smaller than the original.
 
@@ -136,9 +164,9 @@ def size_budget(info: dict, fix: bool = False) -> dict | None:
     if not src or src < 100_000:
         return None
     # A playback fix (e.g. HEVC or AV1 that's already efficient) only needs to stay about the same size.
-    target = src * (1 - HEVC_SAVINGS.get(v.get("codec"), 0.1 if fix else 0.4))
+    target = (fix_bitrate(info) or src * 0.9) if fix else src * (1 - HEVC_SAVINGS.get(v.get("codec"), 0.4))
     pixels = (v.get("width") or 0) * (v.get("height") or 0) * (v.get("fps") or 24)
-    if pixels:
+    if pixels and not fix:  # a fix's target already has its floor, capped at the growth it's allowed
         target = max(target, pixels * MIN_TARGET_BPP)
     maxrate = max(src * 0.8, target * 1.2)
     return {"target": int(target), "maxrate": int(maxrate), "bufsize": int(maxrate * 2)}
@@ -605,6 +633,11 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
             vf = telecine.FFMPEG_DEINTERLACE
             event(jid, "Interlaced video: deinterlacing at the original frame rate")
         job = {**job, "picture_filter": vf}
+    if fix and not (info.get("video") or [{}])[0].get("bitrate"):
+        measured = probe.measure_video_bitrate(src)  # MKVs often don't record it; the whole file's would count audio
+        if measured:
+            info = {**info, "video": [{**info["video"][0], "bitrate": measured}, *info["video"][1:]]}
+            event(jid, f"Measured the original video's bitrate: {measured / 1e6:.2f} Mbps")
     if not repair and not fix and s.quality_check != "off" and not job.get("force"):
         try:
             clip = clip_test_here(jid, src, info, encoder, s, tune, vf)

@@ -229,3 +229,50 @@ def test_file_picture_type_can_be_set_by_hand(env):
     assert c.put(f"/api/files/{fid}/content", json={"content": "nonsense"}).status_code == 400
     c.put(f"/api/files/{fid}/content", json={"content": "auto"})
     assert c.get(f"/api/files/{fid}").json()["picture"]["kind"] == "unknown"
+
+
+
+def test_fix_bitrate_follows_the_source():
+    from nativarr import converter
+    def info(codec, mbps, w=1920, h=1080):
+        return {"duration": 1260, "video": [{"codec": codec, "bitrate": int(mbps * 1e6), "width": w, "height": h,
+                                             "fps": 29.97}], "audio": []}
+    # Lean 1080p sources: the picture floor asks for more, so they get the most a fix may grow (12%).
+    assert converter.fix_bitrate(info("av1", 0.9)) == int(0.9e6 * 1.12)             # Beyblade
+    assert converter.fix_bitrate(info("h264", 1.2)) == int(1.2e6 * 1.12)            # Assassination Classroom (Hi10P)
+    assert converter.fix_bitrate(info("av1", 8)) == int(8e6 * 1.1)                  # AV1 needs a bit more as HEVC
+    assert converter.fix_bitrate(info("h264", 8)) == int(8e6 * 0.85)                # H.264 needs less
+    assert converter.fix_bitrate(info("hevc", 10)) == 10_000_000
+    low = converter.fix_bitrate(info("av1", 0.2))
+    assert low == int(0.2e6 * 1.12)               # the picture floor would want more, but a fix may only grow 12%
+    assert converter.fix_bitrate({"video": [{"codec": "av1"}], "audio": []}) is None
+    b = converter.size_budget(info("av1", 0.9), fix=True)                           # the NAS's own path agrees
+    assert b["target"] == converter.fix_bitrate(info("av1", 0.9))
+
+
+@pytest.mark.skipif(not HAS_FFMPEG, reason="ffmpeg not installed")
+def test_nas_playback_fix_measures_the_real_video_bitrate(env):
+    """MKVs often don't record the video's bitrate; estimating it from the whole file counted the audio as video."""
+    from nativarr import config, converter, db, probe, scanner
+    enc = subprocess.run([converter.FFMPEG, "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
+    if "libsvtav1" not in enc:
+        pytest.skip("no AV1 encoder")
+    movies = env / "media" / "Anime"
+    src = movies / "Beyblade (2001)" / "Beyblade - s01e01.mkv"
+    src.parent.mkdir(parents=True)
+    subprocess.run([converter.FFMPEG, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=24:duration=20",
+                    "-f", "lavfi", "-i", "sine=duration=20", "-vf", "noise=alls=14:allf=t", "-c:v", "libsvtav1",
+                    "-b:v", "400k", "-c:a", "aac", "-b:a", "192k", str(src)], check=True)
+    assert not probe.probe(str(src))["video"][0]["bitrate"]          # not recorded, like Beyblade
+    config.save(config.Settings(libraries=[config.Library(path=str(movies), type="tv")], min_file_size_mb=0,
+                                encoder="libx265", schedule_enabled=False, quality_check="off"))
+    scanner.run_scan()
+    old = os.path.getsize(src)
+    converter.enqueue([db.one("SELECT id FROM files")["id"]], "fix")
+    converter.state["encoders_available"] = ["libx265"]
+    converter.process(db.one("SELECT * FROM jobs"), config.load())
+    j = db.one("SELECT * FROM jobs")
+    assert j["status"] == "done", j
+    ev = " | ".join(e["text"] for e in db.rows("SELECT text FROM job_events WHERE job_id=?", (j["id"],)))
+    assert "Measured the original video's bitrate" in ev, ev
+    assert os.path.getsize(src) <= old * 1.15

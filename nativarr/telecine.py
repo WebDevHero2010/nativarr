@@ -117,3 +117,27 @@ def reference_command(ffmpeg: str, clip: str, out: str, vf: str) -> list[str]:
     """A clip through the same picture filter as the encode, saved losslessly, to score the encode against."""
     return [ffmpeg, "-hide_banner", "-nostdin", "-y", "-v", "error", "-i", clip, "-map", "0:v:0", "-vf", vf,
             "-c:v", "ffv1", "-an", "-sn", out]
+
+
+INTERLACED_MIN = 0.05  # share of sampled frames idet calls interlaced before deinterlacing is worth it
+# (Moby Dick's VC-1 showed combing in 21% of frames; clean progressive video stays well under 1%)
+
+
+def needs_deinterlace(result: dict[str, Any] | None, info: dict[str, Any]) -> bool:
+    """Whether HandBrake's comb detection and deinterlacing should run. Unknown (couldn't check) or flagged
+    interlaced: yes, to be safe. Otherwise only if the fields show interlacing: comb detection can misread
+    the fine lines of clean digital animation and soften them."""
+    v = (info.get("video") or [{}])[0]
+    if result is None or v.get("interlaced"):
+        return True
+    return result.get("interlaced", 0) >= INTERLACED_MIN
+
+
+def progressive_note(result: dict[str, Any] | None, decomb: bool) -> str:
+    if result is None:
+        return "The fields couldn't be checked, so HandBrake looks for combing in every frame, to be safe"
+    pct = f"{result.get('interlaced', 0) * 100:.1f}%"
+    if decomb:
+        return f"Interlacing found in {pct} of the sampled frames: HandBrake deinterlaces the frames that show combing"
+    return (f"No interlacing in the sampled frames ({pct}): HandBrake's deinterlacing is off for this file, so fine "
+            "lines aren't softened")

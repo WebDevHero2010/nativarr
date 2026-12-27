@@ -568,3 +568,64 @@ def test_worker_restores_film_frames_with_ffmpeg_not_handbrake(setup):
     v = probe.probe(str(src))["video"][0]
     assert v["codec"] == "hevc" and abs(v["fps"] - 23.976) < 0.01, v
     assert abs(frames(src) - 40 * 24000 / 1001) <= 3
+
+
+def _encoders():
+    from nativarr import converter
+    return subprocess.run([converter.FFMPEG, "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
+
+
+@pytest.mark.skipif(not __import__("nativarr.handbrake", fromlist=["find"]).find(), reason="HandBrakeCLI not installed")
+@pytest.mark.skipif("libsvtav1" not in _encoders(), reason="no AV1 encoder in this ffmpeg")
+def test_handbrake_playback_fix_stays_about_the_same_size(setup):
+    """Beyblade: a lean AV1 file re-encoded to HEVC for the Shield came out 162% bigger, because HandBrake used a
+    fixed quality. Playback fixes now aim for about the original's bitrate."""
+    from nativarr import converter, db, handbrake, probe, scanner
+    src = setup["movies"] / "Beyblade (2001)" / "Beyblade - s01e01.mkv"
+    src.parent.mkdir(parents=True)
+    subprocess.run([converter.FFMPEG, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=24:duration=30",
+                    "-f", "lavfi", "-i", "sine=duration=30", "-vf", "noise=alls=18:allf=t",
+                    "-c:v", "libsvtav1", "-b:v", "400k", "-pix_fmt", "yuv420p10le", "-c:a", "aac", str(src)], check=True)
+    old = os.path.getsize(src)
+    db.execute("DELETE FROM files")
+    scanner.run_scan()
+    f = db.one("SELECT * FROM files WHERE path LIKE '%Beyblade%'")
+    converter.enqueue([f["id"]], "fix")
+    w = setup["worker"]
+    w.hb = handbrake.find()
+    job = _claim(w)
+    w.run_job(job)
+    j = _settled()
+    assert j["status"] == "done", j
+    assert probe.probe(str(src))["video"][0]["codec"] == "hevc"
+    assert os.path.getsize(src) <= old * 1.15, (old, os.path.getsize(src))
+    text = " | ".join(e["text"] for e in setup["client"].get(f"/api/jobs/{job['id']}/events").json())
+    assert "Playback fix: aiming for about" in text and "(measured from the file)" in text, text
+
+
+@pytest.mark.skipif(not __import__("nativarr.handbrake", fromlist=["find"]).find(), reason="HandBrakeCLI not installed")
+def test_handbrake_skips_deinterlacing_when_nothing_is_interlaced(setup, monkeypatch):
+    """Assassination Classroom: clean progressive digital anime, yet HandBrake 'found combing' in 434 frames and
+    softened them. When the field check finds no interlacing, decomb is off."""
+    from nativarr import config, converter, db, handbrake, scanner
+    src = setup["movies"] / "Clean Anime (2015)" / "Clean Anime (2015).mkv"
+    src.parent.mkdir(parents=True)
+    # A slow pan over a still picture: progressive, and nothing idet could mistake for combing (testsrc2's
+    # moving gradients fool it).
+    subprocess.run([converter.FFMPEG, "-v", "error", "-f", "lavfi", "-i", "smptehdbars=size=1280x720:rate=24:duration=6",
+                    "-vf", "crop=640:360:x='t*40':y=100", "-c:v", "libx264", "-preset", "ultrafast", "-qp", "8", str(src)], check=True)
+    config.save(config.load().model_copy(update={"quality_check": "off", "min_savings_percent": 0}))
+    seen = []
+    real = handbrake.video_command
+    monkeypatch.setattr(handbrake, "video_command", lambda *a, **k: seen.append(real(*a, **k)) or seen[-1])
+    db.execute("DELETE FROM files")
+    scanner.run_scan()
+    converter.enqueue([db.one("SELECT id FROM files WHERE path LIKE '%Clean%'")["id"]])
+    w = setup["worker"]
+    w.hb = handbrake.find()
+    job = _claim(w)
+    w.run_job(job)
+    assert _settled()["status"] == "done"
+    assert seen and all("--decomb" not in c and "--comb-detect" not in c for c in seen), seen
+    text = " | ".join(e["text"] for e in setup["client"].get(f"/api/jobs/{job['id']}/events").json())
+    assert "No interlacing in the sampled frames" in text and "deinterlacing any frames" not in text, text
