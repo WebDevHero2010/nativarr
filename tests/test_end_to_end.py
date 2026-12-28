@@ -509,3 +509,56 @@ def test_review_page_for_clip_failures(env):
     assert "kept.mkv" not in r.text and "/original</location>" in r.text   # only the original to watch
     assert c.post(f"/api/review/{it['job_id']}/dismiss").json() == {"ok": True}
     assert c.get("/api/review").json() == []
+
+
+def test_clip_test_lines_up_a_clip_that_is_a_frame_off(tmp_path):
+    """It's Spring Training, Charlie Brown! on the NAS: the encode was one frame off from its reference (the
+    hardware decoder treated the clip's first frame differently), so in a cartoon drawn on twos every new
+    drawing was compared with the one before: scattered zeros, VMAF 73-79. Clips are lined up first now."""
+    import subprocess
+    from nativarr import cliptest, converter, probe
+    clip, enc = tmp_path / "clip.mkv", tmp_path / "enc.mkv"
+    ff = converter.FFMPEG
+    subprocess.run([ff, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=12:duration=8", "-vf", "fps=24",
+                    "-c:v", "libx264", "-crf", "14", str(clip)], check=True)          # each drawing held 2 frames
+    subprocess.run([ff, "-v", "error", "-i", str(clip), "-vf",
+                    "trim=start_frame=1,setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop=1",
+                    "-c:v", "libx264", "-crf", "22", str(enc)], check=True)          # same length, one frame late
+    r = cliptest.score(ff, str(enc), str(clip), probe.probe(str(clip)), str(tmp_path), "t", 85)
+    assert r["offset"] == 1 and r["frames"][0] == r["frames"][1], r
+    assert r["nearby"][1] > r["nearby"][0] + 0.03, r["nearby"]
+    assert r["passed"] and r["spread"]["min"] > (85 if r["method"] == "vmaf" else 0.95), r
+
+
+
+def test_nas_size_target_encoder_raises_the_target_when_clips_fall_short(env, monkeypatch):
+    """VAAPI on the DS918+ works to a size target, so 'a better quality number' changed nothing and the clip
+    test gave up after one try. Each step now gives it a quarter more bits."""
+    from nativarr import cliptest, config, converter, db, scanner
+    movies, s = setup_library(env, {"V (2020)/V (2020).mkv": {"seconds": 3, "size": "640x360"}})
+    config.save(s.model_copy(update={"quality_check": "keep"}))
+    scales = []
+    real_build = converter.build_commands
+
+    def fake_build(src, dst, enc, st, info, fix=False, tune=None, vf=None, video_only=False, budget_scale=1.0):
+        scales.append(round(budget_scale, 4))
+        return real_build(src, dst, "libx265", st, info, fix, tune, vf, video_only)  # encode in software here
+    monkeypatch.setattr(converter, "build_commands", fake_build)
+    monkeypatch.setattr(converter, "size_budget", lambda info, fix=False: {"target": 2_000_000, "maxrate": 3_000_000,
+                                                                          "bufsize": 4_000_000})
+    real_score = cliptest.score
+
+    def fake_score(*a, **k):  # passes once the target has been raised twice
+        r = real_score(*a, **k)
+        ok = scales[-1] >= 1.5
+        return {**r, "method": "vmaf", "score": 90.0 if ok else 70.0, "passed": ok}
+    monkeypatch.setattr(cliptest, "score", fake_score)
+    scanner.run_scan()
+    converter.enqueue([db.one("SELECT id FROM files")["id"]])
+    converter.state["encoders_available"] = ["hevc_vaapi"]
+    converter.process(db.one("SELECT * FROM jobs"), config.load())
+    j = db.one("SELECT * FROM jobs")
+    assert j["status"] == "done", j
+    assert scales == [1.0, 1.25, 1.5625, 1.5625], scales          # clips at 100%, 125%, 156%; full file at 156%
+    ev = " | ".join(e["text"] for e in db.rows("SELECT text FROM job_events WHERE job_id=?", (j["id"],)))
+    assert "so trying 125% of the size target" in ev and "Clips passed at 156% of the size target" in ev, ev
