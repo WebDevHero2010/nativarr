@@ -632,6 +632,33 @@ def test_handbrake_skips_deinterlacing_when_nothing_is_interlaced(setup, monkeyp
 
 
 @pytest.mark.skipif(not __import__("nativarr.handbrake", fromlist=["find"]).find(), reason="HandBrakeCLI not installed")
+def test_progressive_dvd_keeps_handbrake_deinterlacing_off(setup, monkeypatch):
+    """0.9.9, What a Nightmare: an MPEG-2 29.97 DVD flagged progressive, with no interlacing in 867 sampled frames.
+    HandBrake still 'found combing' in 32% of them (grain and pencil lines) and softened them."""
+    from nativarr import config, converter, db, handbrake, scanner
+    src = setup["movies"] / "Nightmare (1978)" / "Nightmare (1978).mkv"
+    src.parent.mkdir(parents=True)
+    subprocess.run([converter.FFMPEG, "-v", "error", "-f", "lavfi", "-i", "smptehdbars=size=720x480:rate=30000/1001:duration=6",
+                    "-vf", "crop=640:360:x='t*40':y=60,scale=720:480,setfield=prog", "-c:v", "mpeg2video", "-b:v", "6M",
+                    str(src)], check=True)
+    config.save(config.load().model_copy(update={"quality_check": "off", "min_savings_percent": 0}))
+    seen = []
+    real = handbrake.video_command
+    monkeypatch.setattr(handbrake, "video_command", lambda *a, **k: seen.append(real(*a, **k)) or seen[-1])
+    db.execute("DELETE FROM files")
+    scanner.run_scan()
+    converter.enqueue([db.one("SELECT id FROM files WHERE path LIKE '%Nightmare%'")["id"]])
+    w = setup["worker"]
+    w.hb = handbrake.find()
+    job = _claim(w)
+    w.run_job(job)
+    assert _settled()["status"] == "done"
+    assert seen and all("--decomb" not in c and "--comb-detect" not in c for c in seen), seen
+    text = " | ".join(e["text"] for e in setup["client"].get(f"/api/jobs/{job['id']}/events").json())
+    assert "flagged progressive" in text and "No interlacing in the sampled frames" in text, text
+
+
+@pytest.mark.skipif(not __import__("nativarr.handbrake", fromlist=["find"]).find(), reason="HandBrakeCLI not installed")
 @pytest.mark.skipif("libsvtav1" not in _encoders(), reason="no AV1 encoder in this ffmpeg")
 def test_fix_retries_once_when_the_encoder_overshoots(setup, monkeypatch):
     """Beyblade on 0.9.3: NVENC made 1.04 Mbps of the 0.93 asked for, and the file came out 23% larger. The

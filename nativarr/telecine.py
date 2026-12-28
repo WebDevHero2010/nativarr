@@ -186,12 +186,15 @@ def measured(result: dict[str, Any] | None) -> str:
     return " [field check: " + ", ".join(parts) + "]"
 
 
+DISAGREE_SHARE = 0.25  # 0.9.9: What a Nightmare stayed under the first 50% (HandBrake 32%, the field check 0%)
+
+
 def disagreement(result: dict[str, Any] | None, info: dict[str, Any], deint: tuple[int, int]) -> str | None:
     """HandBrake found combing in most frames, but the strict check saw too little to deinterlace a file flagged
     progressive: one of them is wrong, and on the NAS (no HandBrake) the file wouldn't be deinterlaced."""
     combed, total = deint
     v = (info.get("video") or [{}])[0]
-    if not result or not total or combed / total < 0.5 or v.get("interlaced") or result.get("telecined"):
+    if not result or not total or combed / total < DISAGREE_SHARE or v.get("interlaced") or result.get("telecined"):
         return None
     if mislabeled(result, info):
         return None
