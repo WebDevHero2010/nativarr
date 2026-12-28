@@ -193,6 +193,43 @@ def playlist(job_id: int, base_url: str) -> tuple[str, str]:
     return xml, f"{safe} review.xspf"
 
 
+def _xspf(name: str, tracks: list[tuple[str, str]], start: int = 0) -> str:
+    opt = (f'<extension application="http://www.videolan.org/vlc/playlist/0"><vlc:option>start-time={start}'
+           "</vlc:option></extension>") if start else ""
+    body = "".join(f"<track><location>{escape(url)}</location><title>{escape(title)}</title>{opt}</track>"
+                   for url, title in tracks)
+    return ('<?xml version="1.0" encoding="UTF-8"?>\n<playlist xmlns="http://xspf.org/ns/0/" '
+            'xmlns:vlc="http://www.videolan.org/vlc/playlist/ns/0/" version="1">'
+            f"<title>{escape(name)}</title><trackList>{body}</trackList></playlist>\n")
+
+
+def latest_backup(file_id: int) -> dict | None:
+    """The newest conversion of this file whose original is still in the backup folder."""
+    for j in db.rows("SELECT id, backup_path FROM jobs WHERE file_id=? AND status='done' AND backup_path IS NOT NULL "
+                     "ORDER BY id DESC", (file_id,)):
+        if os.path.exists(j["backup_path"]):
+            return j
+    return None
+
+
+def file_playlist(file_id: int, base_url: str, compare: bool = False) -> tuple[str, str]:
+    """0.9.8: play any library file in VLC (or another player that opens XSPF playlists), streamed from the NAS
+    with every track. compare: the original from the backup folder comes second, to switch between them."""
+    f = db.one("SELECT path FROM files WHERE id=?", (file_id,))
+    if not f or not os.path.exists(f["path"]):
+        raise ValueError("The file isn't there anymore")
+    base = base_url.rstrip("/")
+    name = os.path.splitext(os.path.basename(f["path"]))[0]
+    tracks = [(f"{base}/api/files/{file_id}/stream", f"{name} — NEW (converted)" if compare else name)]
+    if compare:
+        b = latest_backup(file_id)
+        if not b:
+            raise ValueError("The original isn't in the backup folder anymore")
+        tracks.append((f"{base}/api/jobs/{b['id']}/backup", f"{name} — ORIGINAL (from the backup folder)"))
+    safe = re.sub(r"[^\w .-]", "", name).strip() or f"file {file_id}"
+    return _xspf(name, tracks), f"{safe}{' compare' if compare else ''}.xspf"
+
+
 def _clock(seconds: float) -> str:
     m, s = divmod(int(seconds), 60)
     return f"{m // 60}:{m % 60:02d}:{s:02d}"

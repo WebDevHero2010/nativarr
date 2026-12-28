@@ -258,6 +258,7 @@ def file_detail(fid: int):
     r["test_clips"] = sum(len(f) for _, _, f in os.walk(clips)) if os.path.isdir(clips) else 0
     from . import content
     r["picture"] = content.classify(r["path"], r["probe"] or {}, override=r.get("content"))
+    r["has_backup"] = bool(review.latest_backup(fid))
     return r
 
 
@@ -755,6 +756,33 @@ def review_playlist(jid: int, request: Request):
         raise HTTPException(404, str(e)) from e
     return Response(xml, media_type="application/xspf+xml",
                     headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@app.get("/api/files/{fid}/vlc.xspf")
+def file_playlist(fid: int, request: Request, compare: bool = False):
+    """0.9.8: a playlist that opens the file in VLC; with compare, the original from the backup folder too."""
+    try:
+        xml, name = review.file_playlist(fid, str(request.base_url), compare)
+    except ValueError as e:
+        raise HTTPException(404, str(e)) from e
+    return Response(xml, media_type="application/xspf+xml",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@app.get("/api/files/{fid}/stream")
+def file_stream(fid: int, request: Request):
+    f = db.one("SELECT path FROM files WHERE id=?", (fid,))
+    if not f or not os.path.exists(f["path"]):
+        raise HTTPException(404, "The file isn't there anymore")
+    return _stream(f["path"], request)
+
+
+@app.get("/api/jobs/{jid}/backup")
+def job_backup(jid: int, request: Request):
+    j = db.one("SELECT backup_path FROM jobs WHERE id=?", (jid,))
+    if not j or not j["backup_path"] or not os.path.exists(j["backup_path"]):
+        raise HTTPException(404, "The original isn't in the backup folder anymore")
+    return _stream(j["backup_path"], request)
 
 
 @app.get("/api/review/{jid}/kept.mkv")
