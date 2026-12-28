@@ -6,6 +6,7 @@ import sqlite3
 import threading
 import time
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Iterator
 
 from . import config
@@ -133,9 +134,46 @@ def connect(write: bool = False) -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+BACKUPS_KEPT = 5
+
+
+def backup_before_upgrade() -> Path | None:
+    """0.9.7: when a new version starts on an existing database, copy it to backups/ first (named by the
+    version it came from), so an upgrade that goes wrong can't lose the job history, review items or
+    settings. Uses SQLite's own backup, which is safe while the file is open. Keeps the last few."""
+    from . import __version__
+    path = _path()
+    if not path.exists() or path.stat().st_size == 0:
+        return None
+    with connect() as c:
+        has_meta = c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone()
+        row = c.execute("SELECT value FROM meta WHERE key='app_version'").fetchone() if has_meta else None
+    previous = row[0] if row else "before-0.9.7"
+    if previous == __version__:
+        return None
+    folder = config.CONFIG_DIR / "backups"
+    folder.mkdir(parents=True, exist_ok=True)
+    dest = folder / f"nativarr-{previous}-{time.strftime('%Y%m%d-%H%M%S')}.db"
+    src, out = sqlite3.connect(path, timeout=30), sqlite3.connect(dest)
+    try:
+        src.backup(out)
+    finally:
+        out.close()
+        src.close()
+    for old in sorted(folder.glob("nativarr-*.db"), key=lambda p: p.stat().st_mtime)[:-BACKUPS_KEPT]:
+        old.unlink(missing_ok=True)
+    return dest
+
+
 def init() -> None:
+    from . import __version__
+    try:
+        backup_before_upgrade()
+    except (OSError, sqlite3.Error) as e:  # never stop the app from starting over a backup
+        print(f"Nativarr: couldn't back up the database before upgrading: {e}", flush=True)
     with connect(write=True) as c:
         c.execute("PRAGMA journal_mode=WAL")
+        c.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
         c.executescript(SCHEMA)
         cols = {r[1] for r in c.execute("PRAGMA table_info(files)")}
         if "ignored" not in cols:
@@ -171,6 +209,7 @@ def init() -> None:
             # (often because the old fixed-quality encode came out bigger) get another chance.
             c.execute("UPDATE files SET no_convert=0")
             c.execute("PRAGMA user_version=1")
+        c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('app_version', ?)", (__version__,))
         # Jobs that were running here when the app stopped go back to the queue. Jobs on a remote worker
         # keep going: the worker is still encoding and reports back, or its lease runs out.
         c.execute("UPDATE jobs SET status='queued', progress=0 WHERE status='running' AND worker IS NULL")

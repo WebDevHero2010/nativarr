@@ -124,3 +124,59 @@ def test_progressive_dvd_isnt_called_interlaced():
     info = {"video": [{"fps": 29.97, "codec": "mpeg2video", "interlaced": False}]}
     n = telecine.note({"telecined": False, "repeated": 0.0, "interlaced": 0.0, "frames": 300}, info)
     assert "flagged progressive" in n and "interlaced video" not in n
+
+
+def test_plan_deinterlaces_mislabeled_progressive_video():
+    """0.9.7, Spring Training: a DVD flagged progressive whose fields are interlaced (HandBrake found combing
+    in 54% of the frames). The NAS has to look at the picture, since bwdif alone trusts the flags."""
+    from nativarr import telecine
+    info = {"video": [{"fps": 29.97, "codec": "mpeg2video", "interlaced": False}]}
+    combed = {"telecined": False, "repeated": 0.0, "interlaced": 0.54, "frames": 300}
+    clean = {"telecined": False, "repeated": 0.0, "interlaced": 0.004, "frames": 300}
+    assert telecine.plan(info, combed, False) == (telecine.FFMPEG_DEINTERLACE_DETECT, False)
+    assert telecine.plan(info, combed, True) == (None, True)          # HandBrake's decomb handles it
+    assert telecine.plan(info, clean, False) == (None, False)
+    assert telecine.plan(info, None, False) == (None, False)          # couldn't check: trust the flags
+    # Sharp moving detail that only looks combed at idet's usual threshold: the strict one decides.
+    sharp = {**clean, "interlaced": 0.84, "interlaced_strict": 0.0}
+    assert telecine.plan(info, sharp, False) == (None, False)
+    n = telecine.note(combed, info)
+    assert "flagged progressive, but 54% of the sampled frames are interlaced" in n and "nothing to" not in n
+    assert "nothing to restore or deinterlace" in telecine.note(clean, info)
+
+
+def test_detect_filter_leaves_clean_video_alone(tmp_path):
+    from nativarr import converter, telecine
+    src = tmp_path / "prog.mkv"
+    subprocess.run([converter.FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "testsrc2=s=720x480:r=30000/1001:d=4", "-c:v", "ffv1", str(src)], check=True)
+    out = subprocess.run([converter.FFMPEG, "-hide_banner", "-nostats", "-i", str(src), "-i", str(src),
+                          "-filter_complex", f"[0:v]{telecine.FFMPEG_DEINTERLACE_DETECT}[a];[a][1:v]psnr",
+                          "-f", "null", "-"], capture_output=True, text=True).stderr
+    assert "average:inf" in out, out[-500:]
+
+
+def test_nas_deinterlaces_a_dvd_flagged_progressive(env):
+    from nativarr import config, converter, db, probe, scanner
+    lib = _library(env, "off")
+    src = lib / "Spring Practice (1997)" / "Spring Practice (1997).mkv"
+    src.parent.mkdir(parents=True, exist_ok=True)
+    # Real 60-field interlaced video, but encoded as progressive frames and flagged progressive.
+    subprocess.run([converter.FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "testsrc2=size=720x480:rate=60000/1001:duration=12", "-f", "lavfi", "-i", "sine=duration=12",
+                    "-vf", "tinterlace=interleave_bottom,setfield=prog", "-r", "30000/1001", "-c:v", "mpeg2video",
+                    "-b:v", "8M", "-c:a", "ac3", "-shortest", str(src)], check=True)
+    assert not probe.probe(str(src))["video"][0].get("interlaced")
+    scanner.run_scan()
+    converter.enqueue([db.one("SELECT id FROM files")["id"]])
+    converter.state["encoders_available"] = ["libx265"]
+    converter.process(db.one("SELECT * FROM jobs"), config.load())
+    j = db.one("SELECT * FROM jobs")
+    assert j["status"] == "done", j
+    ev = " | ".join(e["text"] for e in db.rows("SELECT text FROM job_events WHERE job_id=?", (j["id"],)))
+    assert "flagged progressive, but" in ev and "deinterlacing the frames that show combing" in ev, ev
+    import re
+    out = subprocess.run([converter.FFMPEG, "-hide_banner", "-nostats", "-i", j["path"], "-vf", "idet", "-f", "null", "-"],
+                         capture_output=True, text=True).stderr
+    m = list(re.finditer(r"Multi frame detection: TFF:\s*(\d+)\s*BFF:\s*(\d+)\s*Progressive:\s*(\d+)", out))[-1]
+    assert int(m.group(3)) > 3 * (int(m.group(1)) + int(m.group(2))), m.group(0)

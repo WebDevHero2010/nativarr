@@ -22,6 +22,12 @@ TELECINE_MIN = 0.15   # share of frames with a repeated field that means 3:2 pul
 # video in a mixed file), then drop the duplicate frame in every five.
 FFMPEG_DETELECINE = "fieldmatch=combmatch=full,bwdif=mode=send_frame:deint=interlaced,decimate"
 FFMPEG_DEINTERLACE = "bwdif=mode=send_frame:deint=interlaced"
+# For video whose flags say progressive but whose fields are interlaced (Spring Training's DVD: 54% combed).
+# bwdif only touches frames flagged interlaced, so idet first re-marks each frame by what it sees, with its
+# field order: combed frames are deinterlaced, clean ones pass through untouched (like HandBrake's decomb).
+# The stricter threshold keeps fine moving detail in clean video from being mistaken for combing.
+STRICT = "intl_thres=1.5"
+FFMPEG_DEINTERLACE_DETECT = f"idet={STRICT},bwdif=mode=send_frame:deint=interlaced"
 
 
 def candidate(info: dict[str, Any]) -> bool:
@@ -37,7 +43,7 @@ def _idet(ffmpeg: str, path: str, start: float | None, length: float, limit: flo
     cmd = [ffmpeg, "-hide_banner", "-nostdin", "-nostats"]
     if start is not None:
         cmd += ["-ss", f"{start:.3f}"]
-    cmd += ["-i", path, "-t", f"{length:.3f}", "-map", "0:v:0", "-an", "-sn", "-vf", "idet", "-f", "null", "-"]
+    cmd += ["-i", path, "-t", f"{length:.3f}", "-map", "0:v:0", "-an", "-sn", "-vf", f"idet={STRICT},idet", "-f", "null", "-"]
     try:
         _code, err = _run(cmd, limit, check)
     except (OSError, _TimedOut):
@@ -48,11 +54,18 @@ def _idet(ffmpeg: str, path: str, start: float | None, length: float, limit: flo
                               r"\s*Undetermined:\s*(\d+)", err))
     if not reps:
         return None
+    # The first idet (strict) prints first; the last summary is the usual one.
+    stricts = list(re.finditer(r"Parsed_idet_0[^\n]*Multi frame detection: TFF:\s*(\d+)\s*BFF:\s*(\d+)"
+                               r"\s*Progressive:\s*(\d+)", err))
+    strict = stricts[-1] if stricts else None
     rep, multi = reps[-1], multis[-1] if multis else None
     out = {"neither": int(rep.group(1)), "top": int(rep.group(2)), "bottom": int(rep.group(3))}
     if multi:
         out.update(tff=int(multi.group(1)), bff=int(multi.group(2)), progressive=int(multi.group(3)),
                    undetermined=int(multi.group(4)))
+    if strict and multis and multi.start() > strict.start():
+        out.update(strict_combed=int(strict.group(1)) + int(strict.group(2)),
+                   strict_judged=sum(int(strict.group(i)) for i in (1, 2, 3)))
     return out
 
 
@@ -62,8 +75,11 @@ def decide(stats: list[dict[str, int]]) -> dict[str, Any]:
     combed = sum(s.get("tff", 0) + s.get("bff", 0) for s in stats)
     judged = sum(s.get("tff", 0) + s.get("bff", 0) + s.get("progressive", 0) for s in stats)
     share = repeated / total if total else 0.0
+    s_combed = sum(s.get("strict_combed", 0) for s in stats)
+    s_judged = sum(s.get("strict_judged", 0) for s in stats)
     return {"telecined": total > 0 and share >= TELECINE_MIN, "repeated": round(share, 3),
-            "interlaced": round(combed / judged, 3) if judged else 0.0, "frames": total}
+            "interlaced": round(combed / judged, 3) if judged else 0.0, "frames": total,
+            "interlaced_strict": round(s_combed / s_judged, 3) if s_judged else None}
 
 
 def check_files(ffmpeg: str, files: list[str], check: Callable[[], None] = lambda: None) -> dict[str, Any] | None:
@@ -97,6 +113,10 @@ def note(result: dict[str, Any] | None, info: dict[str, Any]) -> str:
         return (f"Telecined film: {pct} of the sampled frames repeat a field (the 3:2 pattern), so the original "
                 "23.976 film frames are restored (detelecine), with any real interlaced parts deinterlaced")
     if not (info.get("video") or [{}])[0].get("interlaced"):
+        if mislabeled(result, info):
+            return (f"29.97 fps MPEG-2 flagged progressive, but {_shown(result) * 100:.0f}% of the sampled "
+                    f"frames are interlaced (no 3:2 pattern, {pct} repeated): deinterlacing the frames that show "
+                    "combing, at the original frame rate")
         return (f"29.97 fps MPEG-2 flagged progressive, with no 3:2 pattern in the fields ({pct} repeated): kept at "
                 "its frame rate, nothing to restore or deinterlace")
     return (f"29.97 fps interlaced video, not telecined film ({pct} repeated fields): deinterlacing only, at the "
@@ -113,7 +133,21 @@ def plan(info: dict[str, Any], result: dict[str, Any] | None, have_handbrake: bo
     v = (info.get("video") or [{}])[0]
     if v.get("interlaced") and not have_handbrake:
         return FFMPEG_DEINTERLACE, False
+    if mislabeled(result, info) and not have_handbrake:
+        return FFMPEG_DEINTERLACE_DETECT, False
     return None, have_handbrake
+
+
+def mislabeled(result: dict[str, Any] | None, info: dict[str, Any]) -> bool:
+    """Flagged progressive, but the fields show interlacing: the flags can't be trusted, so deinterlacing
+    has to look at the picture itself."""
+    v = (info.get("video") or [{}])[0]
+    if not result or v.get("interlaced") or result.get("telecined"):
+        return False
+    # Overriding the flags takes the strict measurement: fine moving detail (scrolling text, sharp CG) can
+    # look combed at idet's usual threshold.
+    strict = result.get("interlaced_strict")
+    return (strict if strict is not None else result.get("interlaced", 0)) >= INTERLACED_MIN
 
 
 def reference_command(ffmpeg: str, clip: str, out: str, vf: str) -> list[str]:
@@ -134,6 +168,22 @@ def needs_deinterlace(result: dict[str, Any] | None, info: dict[str, Any]) -> bo
     if result is None or v.get("interlaced"):
         return True
     return result.get("interlaced", 0) >= INTERLACED_MIN
+
+
+def _shown(result: dict[str, Any]) -> float:
+    strict = result.get("interlaced_strict")
+    return strict if strict is not None else result.get("interlaced", 0)
+
+
+def nas_progressive_note(result: dict[str, Any] | None, vf: str | None) -> str:
+    """The NAS's version of progressive_note: ffmpeg deinterlaces only when the fields show interlacing."""
+    if result is None:
+        return "The fields couldn't be checked: kept as it is, since the file says it's progressive"
+    pct = f"{_shown(result) * 100:.1f}%"
+    if vf:
+        return (f"Flagged progressive, but interlacing found in {pct} of the sampled frames: deinterlacing the "
+                "frames that show combing")
+    return f"No interlacing in the sampled frames ({pct}): nothing to deinterlace"
 
 
 def progressive_note(result: dict[str, Any] | None, decomb: bool) -> str:

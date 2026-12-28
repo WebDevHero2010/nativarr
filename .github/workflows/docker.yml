@@ -59,12 +59,22 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - id: version
+        # The release tag is made by the Windows workflow, and tags made inside a workflow don't start other
+        # workflows, so main's own builds carry the version: :0.9.7 and :0.9 next to :latest, for pinning
+        # and rolling back.
+        run: |
+          v=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' nativarr/__init__.py)
+          echo "full=$v" >> "$GITHUB_OUTPUT"
+          echo "minor=${v%.*}" >> "$GITHUB_OUTPUT"
       - id: meta
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=${{ steps.version.outputs.full }},enable={{is_default_branch}}
+            type=raw,value=${{ steps.version.outputs.minor }},enable={{is_default_branch}}
             type=semver,pattern={{version}}
             type=sha,format=short
       - name: Build and publish
