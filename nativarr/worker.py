@@ -395,8 +395,14 @@ class Worker:
                                                        stereo_mode=job.get("stereo_mode"), bitrate=bitrate,
                                                        decomb=decomb)
                 send_video = send_video and ok
-            for cmd in ([] if ok else converter.build_commands(src, str(tmp), encoder, settings, info, fix,
-                                                               job.get("tune"), vf)):
+            # Tracks ffmpeg can't copy (WebVTT in MKV): encode only the video; the NAS puts the rest back with
+            # MKVToolNix (0.9.5+).
+            split = not ok and bool(info.get("needs_mkvmerge")) and _version(self.server_version) >= (0, 9, 5)
+            if split:
+                send_video = True
+            for cmd in ([] if ok else converter.build_commands(src, str(video_only if split else tmp), encoder,
+                                                               settings, info, fix, job.get("tune"), vf,
+                                                               video_only=split)):
                 code, err = self._encode(cmd, jid, info, encoder)
                 if code == 0:
                     ok = True

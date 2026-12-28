@@ -667,3 +667,29 @@ def test_fix_retries_once_when_the_encoder_overshoots(setup, monkeypatch):
     assert "so trying once more at" in text, text
     assert j["status"] == "done", (j, text)
     assert os.path.getsize(src) <= old * 1.15 and probe.probe(str(src))["video"][0]["codec"] == "hevc"
+
+
+@pytest.mark.skipif(not __import__("nativarr.handbrake", fromlist=["find"]).find(), reason="HandBrakeCLI not installed")
+@pytest.mark.skipif(not __import__("nativarr.mkv", fromlist=["available"]).available(), reason="MKVToolNix not installed")
+def test_worker_conversion_keeps_webvtt_subtitles(setup):
+    """Lazarus: HandBrake encoded fine, then putting the tracks back failed with 'Subtitle codec 0 is not
+    supported' (WebVTT muxed as S_TEXT/WEBVTT). The NAS now puts them back with MKVToolNix."""
+    import sys
+    sys.path.insert(0, os.path.dirname(__file__))
+    from test_mkv import codec_ids, lazarus
+    from nativarr import config, converter, db, handbrake, scanner
+    src = setup["movies"] / "Lazarus (2025)" / "Lazarus (2025) - S01E02.mkv"
+    lazarus(src)
+    config.save(config.load().model_copy(update={"quality_check": "off", "min_savings_percent": 0}))
+    db.execute("DELETE FROM files")
+    scanner.run_scan()
+    converter.enqueue([db.one("SELECT id FROM files WHERE path LIKE '%Lazarus%'")["id"]])
+    w = setup["worker"]
+    w.hb = handbrake.find()
+    job = _claim(w)
+    w.run_job(job)
+    j = _settled()
+    text = " | ".join(e["text"] for e in setup["client"].get(f"/api/jobs/{job['id']}/events").json())
+    assert j["status"] == "done", (j, text)
+    assert "MKVToolNix puts the tracks back" in text, text
+    assert codec_ids(src) == ["V_MPEGH/ISO/HEVC", "A_AAC", "S_TEXT/ASS", "S_TEXT/WEBVTT"]

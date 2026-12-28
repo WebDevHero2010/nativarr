@@ -296,6 +296,8 @@ python scripts/screenshots.py
 
 Created and maintained by [@WebDevHero2010](https://github.com/WebDevHero2010).
 
+Built on free, open-source tools: [FFmpeg](https://ffmpeg.org) (Jellyfin's build in the Docker image), [HandBrake](https://handbrake.fr), [MKVToolNix](https://mkvtoolnix.download) (for MKV tracks ffmpeg can't copy, such as WebVTT subtitles), [VMAF](https://github.com/Netflix/vmaf), and the approach of [ab-av1](https://github.com/alexheretic/ab-av1) for the clip test.
+
 ## License
 
 [MIT](LICENSE)

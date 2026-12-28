@@ -9,6 +9,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     NATIVARR_FFPROBE=/usr/lib/jellyfin-ffmpeg/ffprobe \
     NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
 
+# MKVToolNix (mkvmerge) copies MKV tracks ffmpeg doesn't know, such as WebVTT subtitles (S_TEXT/WEBVTT).
 # Jellyfin's open-source ffmpeg build ships with the GPU drivers for hardware encoding:
 # Intel (VAAPI and Quick Sync), AMD (VAAPI) and NVIDIA (NVENC, with the NVIDIA container toolkit).
 RUN apt-get update \
@@ -20,6 +21,8 @@ RUN apt-get update \
  && (apt-get update || (sleep 60 && apt-get update)) \
  && (apt-get install -y --no-install-recommends jellyfin-ffmpeg7 || apt-get install -y --no-install-recommends jellyfin-ffmpeg) \
  && "$NATIVARR_FFMPEG" -hide_banner -version | head -1 \
+ && apt-get install -y --no-install-recommends mkvtoolnix \
+ && mkvmerge --version \
  && apt-get purge -y gnupg && apt-get autoremove -y \
  && rm -rf /var/lib/apt/lists/*
 
