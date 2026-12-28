@@ -9,6 +9,15 @@ function Wait-Done($p, $what) {
   if (-not $p.WaitForExit(300000)) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; throw "$what didn't finish in 5 minutes" }
   $p.WaitForExit()  # fills in ExitCode
 }
+# The uninstaller finishes from a temporary copy of itself (_iu*.tmp), after unins000.exe has exited.
+# A reinstall started before it's done gets its new files deleted.
+function Wait-Uninstaller {
+  for ($i = 0; $i -lt 120; $i++) {
+    if (-not (Get-Process | Where-Object { $_.Name -match "^_iu|^unins" })) { return }
+    Start-Sleep 1
+  }
+  throw "The uninstaller was still running after 2 minutes"
+}
 $p = Start-Process -FilePath ".\Nativarr-Worker-Setup.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/TASKS=startup", "/LOG=$PWD\install.log" -PassThru
 Wait-Done $p "Install"
 if ($p.ExitCode -ne 0) { Get-Content install.log -Tail 30; throw "Install failed: $($p.ExitCode)" }
@@ -39,6 +48,7 @@ New-Item -ItemType Directory -Force $data | Out-Null
 Set-Content "$data\worker.json" '{"server": "http://nas:8484"}'
 $p = Start-Process -FilePath "$app\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES" -PassThru
 Wait-Done $p "Uninstall"
+Wait-Uninstaller
 for ($i = 0; $i -lt 60 -and (Test-Path "$app\Nativarr Worker.exe"); $i++) { Start-Sleep 1 }  # it finishes from a temp copy
 if (Test-Path "$app\Nativarr Worker.exe") { throw "Uninstall left the program behind" }
 $run = (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -ErrorAction SilentlyContinue)."Nativarr Worker"
@@ -50,6 +60,7 @@ if (-not $p.WaitForExit(300000)) { throw "Reinstall didn't finish in 5 minutes" 
 Get-Process "Nativarr Worker" -ErrorAction SilentlyContinue | Stop-Process -Force
 $p = Start-Process -FilePath "$app\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/DELETEDATA=1" -PassThru
 Wait-Done $p "Uninstall with delete-data"
+Wait-Uninstaller
 for ($i = 0; $i -lt 60 -and (Test-Path $data); $i++) { Start-Sleep 1 }
 if (Test-Path $data) { throw "Uninstall with delete-data left the settings folder" }
 "$(Get-Date -Format T) Installer OK"
