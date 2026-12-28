@@ -168,29 +168,74 @@ def handbrake_reference_command(hb: str, clip: str, out: str, ten_bit: bool, dec
             "--crop-mode", "none", "--auto-anamorphic", *(["--comb-detect", "--decomb"] if decomb else []), "--vfr"]
 
 
+ALIGN = 2  # frames either way the encoded clip may be off from its reference
+
+
+def _pair(enc_skip: int, ref_skip: int, prep: str) -> tuple[str, str]:
+    """Filters for both inputs: drop frames from the start of one side, then pair frames by position."""
+    e = f"trim=start_frame={enc_skip}," if enc_skip else ""
+    r = f"trim=start_frame={ref_skip}," if ref_skip else ""
+    return f"{e}{prep},setpts=N/(30*TB)", f"{r}{prep},setpts=N/(30*TB)"
+
+
+def align(ffmpeg: str, encoded: str, reference: str, workdir: str) -> tuple[int, dict[int, float]]:
+    """How many frames the encoded clip is off from its reference (+: the encode starts later). A hardware
+    decoder can treat a clip's first frames differently from the software one (It's Spring Training, Charlie
+    Brown! on the NAS: one frame off, so every new drawing was compared with the one before)."""
+    scores: dict[int, float] = {}
+    for k in range(-ALIGN, ALIGN + 1):
+        e, r = _pair(max(0, -k), max(0, k), "scale=480:-2:flags=area,format=yuv420p")
+        graph = f"[0:v]{e}[d];[1:v]{r}[r];[d][r]ssim=shortest=1"
+        try:
+            out = subprocess.run([ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-i", encoded, "-i", reference,
+                                  "-lavfi", graph, "-an", "-sn", "-f", "null", "-"], stdin=subprocess.DEVNULL,
+                                 capture_output=True, text=True, errors="replace", timeout=600, cwd=workdir,
+                                 creationflags=NO_WINDOW).stderr
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        v = quality._parse("ssim", out)
+        if v is not None:
+            scores[k] = v
+    if not scores:
+        return 0, {}
+    best = max(scores, key=lambda k: (scores[k], -abs(k)))
+    if scores.get(0, -1) >= scores[best] - 0.002:  # no real difference: keep them as they are
+        best = 0
+    return best, scores
+
+
 def score(ffmpeg: str, encoded: str, reference: str, info: dict, workdir: str, name: str,
           floor: float) -> dict[str, Any]:
-    """VMAF (or SSIM) of an encoded clip against its reference, with per-frame detail."""
-    ffmpeg = quality.scoring_ffmpeg(ffmpeg)
-    kind = quality.method(ffmpeg)
+    """VMAF (or SSIM) of an encoded clip against its reference, with per-frame detail. Frames are lined up
+    first (up to 2 either way), then paired by position."""
+    scorer = quality.scoring_ffmpeg(ffmpeg)
+    kind = quality.method(scorer)
     v = (info.get("video") or [{}])[0]
     height, ten_bit = v.get("height") or 0, (v.get("bit_depth") or 8) > 8
+    frames = (count_frames(ffmpeg, encoded), count_frames(ffmpeg, reference))
+    offset, nearby = align(ffmpeg, encoded, reference, workdir)
+    fmt = "yuv420p10le" if ten_bit else "yuv420p"
+    scale = ",scale=-2:1080:flags=bicubic" if height > 1080 else ""
+    e, r = _pair(max(0, -offset), max(0, offset), f"format={fmt}{scale}")
     log_name = f"{name}.{'json' if kind == 'vmaf' else 'txt'}"  # relative: the command runs in workdir
-    graph = quality._graph(kind, height, ten_bit, 0, "", log_name)
-    cmd = [ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-i", encoded, "-i", reference,
+    metric = "libvmaf=n_threads=4:n_subsample=2:shortest=1" if kind == "vmaf" else "ssim=shortest=1"
+    metric += f":log_fmt=json:log_path={log_name}" if kind == "vmaf" else f":stats_file={log_name}"
+    graph = f"[0:v]{e}[d];[1:v]{r}[r];[d][r]{metric}"
+    cmd = [scorer, "-hide_banner", "-nostdin", "-nostats", "-i", encoded, "-i", reference,
            "-lavfi", graph, "-an", "-sn", "-f", "null", "-"]
     try:
-        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
-                           timeout=1800, cwd=workdir, creationflags=NO_WINDOW)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        raise ClipTestError(f"scoring failed: {e}") from e
-    value = quality._parse(kind, r.stderr)
+        res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
+                             timeout=1800, cwd=workdir, creationflags=NO_WINDOW)
+    except (OSError, subprocess.TimeoutExpired) as ex:
+        raise ClipTestError(f"scoring failed: {ex}") from ex
+    value = quality._parse(kind, res.stderr)
     if value is None:
-        raise ClipTestError("scoring gave no result: " + ((r.stderr.strip().splitlines() or ["?"])[-1])[:300])
-    frames = quality.frame_scores(kind, os.path.join(workdir, log_name))
+        raise ClipTestError("scoring gave no result: " + ((res.stderr.strip().splitlines() or ["?"])[-1])[:300])
+    per_frame = quality.frame_scores(kind, os.path.join(workdir, log_name))
     floor_here = floor if kind == "vmaf" else quality.ssim_floor(floor)
-    return {"method": kind, "score": value, "spread": quality.frame_summary(kind, frames, floor_here),
-            "passed": value >= floor_here}
+    return {"method": kind, "score": value, "spread": quality.frame_summary(kind, per_frame, floor_here),
+            "passed": value >= floor_here, "frames": frames, "offset": offset,
+            "nearby": {k: round(x, 4) for k, x in sorted(nearby.items())}}
 
 
 def count_frames(ffmpeg: str, path: str) -> int:
@@ -209,7 +254,7 @@ def run(ffmpeg: str, src: str, info: dict, workdir: str, start_q: int, floor: fl
         reference: Reference | None = None, search: bool = True,
         note: Callable[[str], None] = lambda text: None,
         check: Callable[[], None] = lambda: None, clips: list[str] | None = None,
-        pictures: str | None = None) -> dict[str, Any]:
+        pictures: str | None = None, describe: Callable[[int], str] | None = None) -> dict[str, Any]:
     """Test the settings on short clips. Returns passed, quality (the setting to use), tries, summary, report.
     Raises ClipTestError if the clips couldn't be made or scored (the caller then works as before).
     check() is called between steps and may raise to stop (cancelled, worker quitting).
@@ -236,6 +281,7 @@ def run(ffmpeg: str, src: str, info: dict, workdir: str, start_q: int, floor: fl
     note(f"Testing the settings on {len(clips)} short clips (at "
          + ", ".join(_clock(c["at"]) for c in clips) + ") before the full encode")
 
+    say = describe or (lambda x: f"quality {x}")  # how a setting reads ("quality 22", "125% of the size target")
     q, tried, method = int(start_q), [], "vmaf"
     v = (info.get("video") or [{}])[0]
     while True:
@@ -252,7 +298,7 @@ def run(ffmpeg: str, src: str, info: dict, workdir: str, start_q: int, floor: fl
             check()
             s = score(ffmpeg, out, c["ref"], info, workdir, f"clip{n}-q{q}", floor)
             method = s["method"]
-            s.update(q=q, deinterlaced=deint, frames=(count_frames(ffmpeg, out), count_frames(ffmpeg, c["ref"])))
+            s.update(q=q, deinterlaced=deint)
             c["tries"].append(s)
             if s["passed"]:
                 c["passed_at"] = q
@@ -273,8 +319,8 @@ def run(ffmpeg: str, src: str, info: dict, workdir: str, start_q: int, floor: fl
             passed = False
             break
         worst = min(failing, key=lambda c: c["tries"][-1]["score"])
-        note(f"At quality {q}, {len(failing)} clip(s) fell short ({_fmt(method, worst['tries'][-1]['score'])} "
-             f"at {_clock(worst['at'])}), so trying quality {q - STEP}")
+        note(f"At {say(q)}, {len(failing)} clip(s) fell short ({_fmt(method, worst['tries'][-1]['score'])} "
+             f"at {_clock(worst['at'])}), so trying {say(q - STEP)}")
         q -= STEP
 
     final = [c["tries"][-1]["score"] for c in clips]
@@ -282,22 +328,23 @@ def run(ffmpeg: str, src: str, info: dict, workdir: str, start_q: int, floor: fl
     label = "VMAF" if method == "vmaf" else "SSIM"
     minimum = f"{floor:g}" if method == "vmaf" else f"{quality.ssim_floor(floor):.3f}"
     if passed:
-        summary = (f"Clips passed at quality {q}: {label} " + ", ".join(fmt(x) for x in final)
+        summary = (f"Clips passed at {say(q)}: {label} " + ", ".join(fmt(x) for x in final)
                    + f" (minimum {minimum})" + (f"; tried {', '.join(map(str, tried))}" if len(tried) > 1 else ""))
     else:
-        summary = (f"The clips didn't reach the minimum ({minimum}) even at quality {q}: {label} "
+        summary = (f"The clips didn't reach the minimum ({minimum}) even at {say(q)}: {label} "
                    + ", ".join(fmt(x) for x in final) + (f"; tried {', '.join(map(str, tried))}" if len(tried) > 1 else ""))
     result = {"passed": passed, "quality": q, "tried": tried, "method": method,
               "worst": min(final), "scores": final, "summary": summary,
               "clips": [{"at": c["at"], "score": c["tries"][-1]["score"], "worst_at": c.get("worst_at", c["at"]),
                          "tries": [[t["q"], round(t["score"], 4)] for t in c["tries"]]} for c in clips],
               "pictures": {i: c["picture"] for i, c in enumerate(clips) if c.get("picture") and not passed},
-              "report": _report(method, v, clips, floor, reference is not None)}
+              "report": _report(method, v, clips, floor, reference is not None, say)}
     shutil.rmtree(workdir, ignore_errors=True)
     return result
 
 
-def _report(method: str, v: dict, clips: list[dict], floor: float, handbrake_ref: bool) -> str:
+def _report(method: str, v: dict, clips: list[dict], floor: float, handbrake_ref: bool,
+            say: Callable[[int], str] = lambda x: f"quality {x}") -> str:
     fmt = lambda x: _fmt(method, x)  # noqa: E731
     floor_here = floor if method == "vmaf" else quality.ssim_floor(floor)
     lines = [f"Clip test details ({method.upper()}, frames under {fmt(floor_here)} count as low): original "
@@ -309,8 +356,12 @@ def _report(method: str, v: dict, clips: list[dict], floor: float, handbrake_ref
         for t in c["tries"]:
             sp = t.get("spread") or {}
             d, total = t.get("deinterlaced") or (0, 0)
-            line = f"Clip {n} at {_clock(c['at'])}, quality {t['q']}: {fmt(t['score'])}"
-            line += f"; frames {t['frames'][0]} encoded vs {t['frames'][1]} reference"
+            line = f"Clip {n} at {_clock(c['at'])}, {say(t['q'])}: {fmt(t['score'])}"
+            if t.get("frames"):
+                line += f"; frames {t['frames'][0]} encoded vs {t['frames'][1]} reference"
+            if t.get("nearby"):
+                line += (f", lined up by {t.get('offset', 0):+d} (SSIM " + ", ".join(
+                    f"{k:+d}: {x:.3f}" for k, x in t["nearby"].items()) + ")")
             if total:
                 line += f"; HandBrake deinterlaced {d} of {total}"
             if sp:

@@ -96,6 +96,9 @@ def note(result: dict[str, Any] | None, info: dict[str, Any]) -> str:
     if result["telecined"]:
         return (f"Telecined film: {pct} of the sampled frames repeat a field (the 3:2 pattern), so the original "
                 "23.976 film frames are restored (detelecine), with any real interlaced parts deinterlaced")
+    if not (info.get("video") or [{}])[0].get("interlaced"):
+        return (f"29.97 fps MPEG-2 flagged progressive, with no 3:2 pattern in the fields ({pct} repeated): kept at "
+                "its frame rate, nothing to restore or deinterlace")
     return (f"29.97 fps interlaced video, not telecined film ({pct} repeated fields): deinterlacing only, at the "
             "original frame rate")
 

@@ -117,3 +117,10 @@ def test_a_chatty_program_cant_stall_the_checks():
     assert code == 0 and time.time() - t0 < 30
     assert err.rstrip().endswith("Repeated Fields: Neither: 3 Top: 1 Bottom: 1")   # the summary at the end is kept
     assert len(err) < 100_000                                                         # only the tail is held
+
+
+def test_progressive_dvd_isnt_called_interlaced():
+    from nativarr import telecine
+    info = {"video": [{"fps": 29.97, "codec": "mpeg2video", "interlaced": False}]}
+    n = telecine.note({"telecined": False, "repeated": 0.0, "interlaced": 0.0, "frames": 300}, info)
+    assert "flagged progressive" in n and "interlaced video" not in n

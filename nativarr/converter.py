@@ -176,10 +176,10 @@ def size_budget(info: dict, fix: bool = False) -> dict | None:
 
 def build_commands(src: str, dst: str, encoder: str, s: config.Settings, info: dict,
                    fix: bool = False, tune: str | None = None, vf: str | None = None,
-                   video_only: bool = False) -> list[list[str]]:
+                   video_only: bool = False, budget_scale: float = 1.0) -> list[list[str]]:
     """Return one or more ffmpeg commands to try in order (hardware decode first, then fallbacks).
     fix=True: a playback fix, so the result must be plain 4:2:0 video and needn't be much smaller."""
-    attempts = _build_commands(src, dst, encoder, s, info, fix, tune, video_only)
+    attempts = _build_commands(src, dst, encoder, s, info, fix, tune, video_only, budget_scale)
     if fix:
         # Frames decoded straight onto the GPU keep the source's color format (4:4:4, 12-bit), which is the
         # problem being fixed, so convert in software first.
@@ -205,7 +205,8 @@ def build_commands(src: str, dst: str, encoder: str, s: config.Settings, info: d
 
 
 def _build_commands(src: str, dst: str, encoder: str, s: config.Settings, info: dict,
-                    fix: bool, tune: str | None = None, video_only: bool = False) -> list[list[str]]:
+                    fix: bool, tune: str | None = None, video_only: bool = False,
+                    budget_scale: float = 1.0) -> list[list[str]]:
     is_mp4 = os.path.splitext(dst)[1].lower() in MP4_EXTS
     v = (info.get("video") or [{}])[0]
     ten_bit = (v.get("bit_depth") or 8) > 8
@@ -225,6 +226,8 @@ def _build_commands(src: str, dst: str, encoder: str, s: config.Settings, info: 
     head = [FFMPEG, "-hide_banner", "-nostdin", "-y", "-v", "error"]
     q = str(s.quality)
     budget = size_budget(info, fix)
+    if budget and budget_scale != 1.0:  # the clip test asked for more (or less) than the usual size target
+        budget = {k: int(v * budget_scale) for k, v in budget.items()}
     cap = (["-maxrate", str(budget["maxrate"]), "-bufsize", str(budget["bufsize"])] if budget else [])
 
     if encoder == "hevc_nvenc":
@@ -618,7 +621,7 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
     event(jid, f"Started on the NAS with {ENCODER_NAMES.get(encoder, encoder)}"
                + (f", level relabel to {level:g}" if level else ""))
     config.CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    tune, vf = None, None
+    tune, vf, budget_scale = None, None, 1.0
     if not repair:
         space = space_problem(src, os.path.getsize(src), s, temp_dir=str(config.CACHE_DIR))
         if space:
@@ -658,6 +661,7 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
                 scanner.reanalyze_all()
                 return finish("skipped", clip_failed_message(clip["summary"]))
             s = s.model_copy(update={"quality": clip["quality"]})
+            budget_scale = clip.get("budget_scale", 1.0)
             job = {**job, "clip_checked": True}
             db.execute("UPDATE jobs SET clip_checked=1, quality=? WHERE id=?", (clip["summary"][:500], jid))
     t0 = time.time()
@@ -673,7 +677,8 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
     err = "ffmpeg failed"
     ok = False
     commands = (repair_commands(src, tmp, info, level, video_only=split) if repair
-                else build_commands(src, tmp, encoder, s, info, fix, tune, vf, video_only=split))
+                else build_commands(src, tmp, encoder, s, info, fix, tune, vf, video_only=split,
+                                    budget_scale=budget_scale))
     for cmd in commands:
         log.info("Encoding %s with %s", src, encoder)
         fps = float((info.get("video") or [{}])[0].get("fps") or 0)
@@ -762,17 +767,26 @@ def clip_failed_message(summary: str) -> str:
             "If the original looks no better to you, use Convert anyway.")
 
 
+BUDGET_STEP = 1.25  # each clip-test step for a size-target encoder: a quarter more bits
+
+
 def clip_test_here(jid: int, src: str, info: dict, encoder: str, s: config.Settings,
                    tune: str | None = None, vf: str | None = None) -> dict | None:
     """The clip test on the NAS, with the NAS's own ffmpeg settings. None if it couldn't run (the whole file
     is then checked afterwards, as before). Raises _Stopped if the job was cancelled meanwhile."""
     from . import cliptest
     # A size target (VBR) doesn't change with the quality number, so then there's only one setting to test.
-    searchable = encoder in ("libx265", "hevc_nvenc") or not size_budget(info)
+    # Encoders working to a size target (VBR, like the DS918+'s VAAPI) don't change with the quality number, so
+    # each step raises the size target by a quarter instead (It's Spring Training, Charlie Brown! had one try).
+    by_size = not (encoder in ("libx265", "hevc_nvenc") or not size_budget(info))
+
+    def scale(q: int) -> float:
+        return BUDGET_STEP ** ((s.quality - q) / cliptest.STEP) if by_size else 1.0
 
     def encode(clip: str, out: str, q: int) -> tuple[bool, str, tuple[int, int]]:
         last = "ffmpeg failed"
-        for cmd in build_commands(clip, out, encoder, s.model_copy(update={"quality": q}), info, False, tune, vf):
+        for cmd in build_commands(clip, out, encoder, s.model_copy(update={"quality": q}), info, False, tune, vf,
+                                  budget_scale=scale(q)):
             try:
                 r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
                                    timeout=1800, creationflags=NO_WINDOW)
@@ -799,7 +813,8 @@ def clip_test_here(jid: int, src: str, info: dict, encoder: str, s: config.Setti
             return r.returncode == 0
 
         r = cliptest.run(FFMPEG, src, info, work, s.quality, s.quality_min, encode, reference if vf else None,
-                         search=searchable,
+                         search=True, describe=(lambda q: f"{scale(q) * 100:.0f}% of the size target") if by_size
+                         else None,
                          note=lambda text: event(jid, text), check=check,
                          pictures=review.picture_path(jid, 0).replace("-s0.jpg", "-s{n}.jpg"))
     except cliptest.ClipTestError as e:
@@ -809,6 +824,7 @@ def clip_test_here(jid: int, src: str, info: dict, encoder: str, s: config.Setti
         shutil.rmtree(work, ignore_errors=True)
     event(jid, r["summary"], "info" if r["passed"] else "warning")
     event(jid, r["report"], "detail")
+    r["budget_scale"] = scale(r["quality"])
     if not r["passed"]:
         review.save(jid, review.clip_data(r, s.quality_min, r.get("pictures") or {}))
     return r
