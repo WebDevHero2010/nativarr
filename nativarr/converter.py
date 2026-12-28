@@ -643,6 +643,11 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
         elif (info.get("video") or [{}])[0].get("interlaced"):
             vf = telecine.FFMPEG_DEINTERLACE
             event(jid, "Interlaced video: deinterlacing at the original frame rate")
+        else:
+            # Flagged progressive: the flags can be wrong (Spring Training's DVD, Moby Dick's VC-1), so look.
+            fields = telecine.check_source(FFMPEG, src, info)
+            vf, _hb = telecine.plan(info, fields, False)
+            event(jid, telecine.nas_progressive_note(fields, vf))
         job = {**job, "picture_filter": vf}
     if fix and not (info.get("video") or [{}])[0].get("bitrate"):
         measured = probe.measure_video_bitrate(src, info)  # MKVs often don't record it; the whole file's would count audio

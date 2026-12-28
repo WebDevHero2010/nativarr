@@ -75,7 +75,9 @@ jobs:
 
       - name: Self-test the packaged app
         run: |
-          $p = Start-Process -FilePath "dist\Nativarr Worker\Nativarr Worker.exe" -ArgumentList "--self-test", "$PWD\selftest.json" -Wait -PassThru
+          $p = Start-Process -FilePath "dist\Nativarr Worker\Nativarr Worker.exe" -ArgumentList "--self-test", "$PWD\selftest.json" -PassThru
+          if (-not $p.WaitForExit(300000)) { Stop-Process -Id $p.Id -Force; throw "Self-test didn't finish in 5 minutes" }
+          $p.WaitForExit()
           Get-Content selftest.json
           if ($p.ExitCode -ne 0) { throw "Self-test failed with exit code $($p.ExitCode)" }
 
@@ -97,46 +99,36 @@ jobs:
       - name: Test the installer (install, check, uninstall)
         timeout-minutes: 15
         run: |
-          $p = Start-Process -FilePath ".\Nativarr-Worker-Setup.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/TASKS=startup", "/LOG=$PWD\install.log" -Wait -PassThru
-          if ($p.ExitCode -ne 0) { Get-Content install.log -Tail 30; throw "Install failed: $($p.ExitCode)" }
-          $app = "$env:LOCALAPPDATA\Programs\Nativarr Worker"
-          foreach ($f in "Nativarr Worker.exe", "ffmpeg\ffmpeg.exe", "handbrake\HandBrakeCLI.exe") {
-            if (-not (Test-Path "$app\$f")) { throw "Missing after install: $f" }
+          # Started through WMI so it shares nothing with this step: programs the installer leaves running
+          # used to inherit this step's output and keep it open past its time limit (0.9.6, 0.9.7).
+          Remove-Item installer-test.log, installer-test.done -ErrorAction SilentlyContinue
+          $cmd = "pwsh -NoProfile -ExecutionPolicy Bypass -File `"$PWD\packaging\windows\run-installer-test.ps1`""
+          $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmd; CurrentDirectory = "$PWD" }
+          if ($r.ReturnValue -ne 0) { throw "Couldn't start the installer test: $($r.ReturnValue)" }
+          for ($i = 0; $i -lt 720 -and -not (Test-Path installer-test.done); $i++) { Start-Sleep 1 }
+          Get-Content installer-test.log -ErrorAction SilentlyContinue
+          "--- still running after the test:"
+          $left = Get-Process | Where-Object { $_.Name -match "Nativarr|unins|_iu|HandBrake|ffmpeg|Setup" }
+          $left | Format-Table Id, Name, StartTime -AutoSize | Out-String
+          $left | Stop-Process -Force -ErrorAction SilentlyContinue
+          if (-not (Test-Path installer-test.done)) {
+            Stop-Process -Id $r.ProcessId -Force -ErrorAction SilentlyContinue
+            throw "The installer test didn't finish in 12 minutes (see how far it got above)"
           }
-          $run = (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run")."Nativarr Worker"
-          if ($run -notlike "*Programs\Nativarr Worker*") { throw "Startup entry wrong: $run" }
-          Get-Process "Nativarr Worker" -ErrorAction SilentlyContinue | Stop-Process -Force
-          $p = Start-Process -FilePath "$app\Nativarr Worker.exe" -ArgumentList "--self-test", "$PWD\installed-selftest.json" -Wait -PassThru
-          if ($p.ExitCode -ne 0) { Get-Content installed-selftest.json; throw "Installed app self-test failed" }
-          # Automatic update: the worker runs the Setup silently with /AUTOUPDATE=1, and it must start again after.
-          Get-Process "Nativarr Worker" -ErrorAction SilentlyContinue | Stop-Process -Force
-          # -Wait would also wait for the worker Setup starts at the end, forever: wait for Setup itself only.
-          $p = Start-Process -FilePath ".\Nativarr-Worker-Setup.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/AUTOUPDATE=1", "/LOG=$PWD\update.log" -PassThru
-          if (-not $p.WaitForExit(300000)) { throw "Auto-update Setup didn't finish in 5 minutes" }
-          if ($p.ExitCode -ne 0) { Get-Content update.log -Tail 30; throw "Auto-update install failed: $($p.ExitCode)" }
-          $started = $false
-          for ($i = 0; $i -lt 30 -and -not $started; $i++) { Start-Sleep 1; $started = [bool](Get-Process "Nativarr Worker" -ErrorAction SilentlyContinue) }
-          if (-not $started) { Get-Content update.log -Tail 30; throw "The worker didn't start again after an automatic update" }
-          Get-Process "Nativarr Worker" -ErrorAction SilentlyContinue | Stop-Process -Force
-          "Auto-update restart OK"
-          # Settings survive a normal (silent) uninstall...
-          $data = "$env:APPDATA\Nativarr Worker"
-          New-Item -ItemType Directory -Force $data | Out-Null
-          Set-Content "$data\worker.json" '{"server": "http://nas:8484"}'
-          Start-Process -FilePath "$app\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES" -Wait | Out-Null
-          for ($i = 0; $i -lt 60 -and (Test-Path "$app\Nativarr Worker.exe"); $i++) { Start-Sleep 1 }  # it finishes from a temp copy
-          if (Test-Path "$app\Nativarr Worker.exe") { throw "Uninstall left the program behind" }
-          $run = (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -ErrorAction SilentlyContinue)."Nativarr Worker"
-          if ($run) { throw "Uninstall left the startup entry" }
-          if (-not (Test-Path "$data\worker.json")) { throw "A normal uninstall deleted the settings" }
-          # ...and go with the "delete my settings" choice (/DELETEDATA=1 when silent).
-          $p = Start-Process -FilePath ".\Nativarr-Worker-Setup.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -PassThru
-          if (-not $p.WaitForExit(300000)) { throw "Reinstall didn't finish in 5 minutes" }
-          Get-Process "Nativarr Worker" -ErrorAction SilentlyContinue | Stop-Process -Force
-          Start-Process -FilePath "$app\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/DELETEDATA=1" -Wait | Out-Null
-          for ($i = 0; $i -lt 60 -and (Test-Path $data); $i++) { Start-Sleep 1 }
-          if (Test-Path $data) { throw "Uninstall with delete-data left the settings folder" }
-          "Installer OK"
+          if ((Get-Content installer-test.done) -ne "ok") { throw "The installer test failed (see above)" }
+
+      - name: Keep the installer test's log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-test-log
+          path: |
+            installer-test.log
+            installer-test.err
+            install.log
+            update.log
+            reinstall.log
+          if-no-files-found: ignore
 
       - uses: actions/upload-artifact@v4
         with:

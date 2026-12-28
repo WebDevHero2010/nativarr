@@ -336,6 +336,12 @@ class Worker:
                                     "are restored with ffmpeg's field matching")
             elif not fix and not self.hb and (info.get("video") or [{}])[0].get("interlaced"):
                 vf = telecine.FFMPEG_DEINTERLACE
+            elif not fix and not self.hb:
+                # No HandBrake, flagged progressive: deinterlace with ffmpeg if the fields say so anyway.
+                with self._heartbeat(jid, 0, "Checking the fields for interlacing", encoder):
+                    fields = telecine.check_source(converter.FFMPEG, src, info)
+                vf, use_hb = telecine.plan(info, fields, False)
+                self._note(jid, telecine.nas_progressive_note(fields, vf))
             decomb = True
             if use_hb and not telecine.candidate(info):
                 # Progressive sources too: deinterlace only when the fields show interlacing (Moby Dick's VC-1 does;
