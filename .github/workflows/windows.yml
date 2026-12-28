@@ -99,17 +99,23 @@ jobs:
       - name: Test the installer (install, check, uninstall)
         timeout-minutes: 15
         run: |
-          # In its own PowerShell, output to a file: anything the installer leaves running can't keep this step
-          # open (0.9.6/0.9.7 hung here past the step's time limit), and the log shows how far it got.
-          $t = Start-Process pwsh -ArgumentList "-NoProfile", "-File", "packaging\windows\test-installer.ps1" -RedirectStandardOutput installer-test.log -RedirectStandardError installer-test.err -PassThru -NoNewWindow
-          $done = $t.WaitForExit(720000)
-          if ($done) { $t.WaitForExit() }
-          Get-Content installer-test.log, installer-test.err -ErrorAction SilentlyContinue
+          # Started through WMI so it shares nothing with this step: programs the installer leaves running
+          # used to inherit this step's output and keep it open past its time limit (0.9.6, 0.9.7).
+          Remove-Item installer-test.log, installer-test.done -ErrorAction SilentlyContinue
+          $cmd = "pwsh -NoProfile -ExecutionPolicy Bypass -File `"$PWD\packaging\windows\run-installer-test.ps1`""
+          $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmd; CurrentDirectory = "$PWD" }
+          if ($r.ReturnValue -ne 0) { throw "Couldn't start the installer test: $($r.ReturnValue)" }
+          for ($i = 0; $i -lt 720 -and -not (Test-Path installer-test.done); $i++) { Start-Sleep 1 }
+          Get-Content installer-test.log -ErrorAction SilentlyContinue
           "--- still running after the test:"
-          Get-Process | Where-Object { $_.Name -match "Nativarr|unins|_iu|HandBrake|ffmpeg|Setup" } | Format-Table Id, Name, StartTime -AutoSize | Out-String
-          Get-Process | Where-Object { $_.Name -match "Nativarr|unins|_iu|HandBrake|ffmpeg|Setup" } | Stop-Process -Force -ErrorAction SilentlyContinue
-          if (-not $done) { Stop-Process -Id $t.Id -Force -ErrorAction SilentlyContinue; throw "The installer test didn't finish in 12 minutes (see how far it got above)" }
-          if ($t.ExitCode -ne 0) { throw "The installer test failed (see above)" }
+          $left = Get-Process | Where-Object { $_.Name -match "Nativarr|unins|_iu|HandBrake|ffmpeg|Setup" }
+          $left | Format-Table Id, Name, StartTime -AutoSize | Out-String
+          $left | Stop-Process -Force -ErrorAction SilentlyContinue
+          if (-not (Test-Path installer-test.done)) {
+            Stop-Process -Id $r.ProcessId -Force -ErrorAction SilentlyContinue
+            throw "The installer test didn't finish in 12 minutes (see how far it got above)"
+          }
+          if ((Get-Content installer-test.done) -ne "ok") { throw "The installer test failed (see above)" }
 
       - name: Keep the installer test's log
         if: always()
