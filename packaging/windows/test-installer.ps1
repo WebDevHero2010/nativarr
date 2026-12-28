@@ -2,6 +2,7 @@
 # Run by the Windows workflow in its own PowerShell with output to a file, so programs it leaves
 # running can't hold the workflow step open. $PWD is the folder with Nativarr-Worker-Setup.exe.
 $ErrorActionPreference = "Stop"
+Set-PSDebug -Trace 1   # every line as it runs, so a hang shows exactly where
 # Never Start-Process -Wait here: it also waits for anything the program leaves running (the worker
 # Setup starts, the uninstaller's temp copy), with no time limit, and hung this step now and then.
 function Wait-Done($p, $what) {

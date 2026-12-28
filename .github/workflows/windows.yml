@@ -111,6 +111,19 @@ jobs:
           if (-not $done) { Stop-Process -Id $t.Id -Force -ErrorAction SilentlyContinue; throw "The installer test didn't finish in 12 minutes (see how far it got above)" }
           if ($t.ExitCode -ne 0) { throw "The installer test failed (see above)" }
 
+      - name: Keep the installer test's log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-test-log
+          path: |
+            installer-test.log
+            installer-test.err
+            install.log
+            update.log
+            reinstall.log
+          if-no-files-found: ignore
+
       - uses: actions/upload-artifact@v4
         with:
           name: Nativarr-Worker-Windows-x64
