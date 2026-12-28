@@ -326,9 +326,11 @@ class Worker:
             # Telecined film (NTSC DVDs, US TV masters) gets its film frames back with ffmpeg; other interlaced
             # video is deinterlaced (HandBrake's decomb, or ffmpeg's without HandBrake).
             vf, use_hb = None, bool(self.hb)
+            self._fields = None  # this job's field check, to compare with what HandBrake finds
             if not fix and telecine.candidate(info):
                 with self._heartbeat(jid, 0, "Checking the fields for telecined film", encoder):
                     tc = telecine.check_source(converter.FFMPEG, src, info)
+                self._fields = tc
                 self._note(jid, telecine.note(tc, info))
                 vf, use_hb = telecine.plan(info, tc, bool(self.hb))
                 if self.hb and not use_hb:
@@ -340,6 +342,7 @@ class Worker:
                 # No HandBrake, flagged progressive: deinterlace with ffmpeg if the fields say so anyway.
                 with self._heartbeat(jid, 0, "Checking the fields for interlacing", encoder):
                     fields = telecine.check_source(converter.FFMPEG, src, info)
+                self._fields = fields
                 vf, use_hb = telecine.plan(info, fields, False)
                 self._note(jid, telecine.nas_progressive_note(fields, vf))
             decomb = True
@@ -348,6 +351,7 @@ class Worker:
                 # clean digital anime doesn't, and comb detection misreads its fine lines).
                 with self._heartbeat(jid, 0, "Checking the fields for interlacing", encoder):
                     fields = telecine.check_source(converter.FFMPEG, src, info)
+                self._fields = fields
                 decomb = telecine.needs_deinterlace(fields, info)
                 self._note(jid, telecine.progressive_note(fields, decomb))
             bitrate = None
@@ -585,6 +589,9 @@ class Worker:
         deint = handbrake.deinterlaced(log_text)
         if deint[0]:
             self._note(jid, f"HandBrake found combing in {deint[0]:,} of {deint[1]:,} frames and deinterlaced them")
+            odd = telecine.disagreement(getattr(self, "_fields", None), info, deint)
+            if odd:
+                self._note(jid, odd, "warning")
         if not remux_here:
             return True, used, deint  # the NAS puts the other tracks back
         # Older Nativarr on the NAS: put the tracks back here. This reads the whole original again, which can

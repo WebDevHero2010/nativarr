@@ -18,9 +18,10 @@ def test_new_version_backs_up_the_database_first(env, monkeypatch):
     db.init()
     assert len(list(folder.glob("*.db"))) == 1
     # An upgrade: backed up under the version it came from.
+    current = nativarr.__version__
     monkeypatch.setattr(nativarr, "__version__", "9.9.9")
     db.init()
-    assert len(list(folder.glob("nativarr-0.9.7-*.db"))) == 1
+    assert len(list(folder.glob(f"nativarr-{current}-*.db"))) == 1
 
 
 def test_only_the_last_few_backups_are_kept(env, monkeypatch):

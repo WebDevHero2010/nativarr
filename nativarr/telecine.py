@@ -106,6 +106,10 @@ def check_source(ffmpeg: str, src: str, info: dict[str, Any],
 
 
 def note(result: dict[str, Any] | None, info: dict[str, Any]) -> str:
+    return _note(result, info) + measured(result)
+
+
+def _note(result: dict[str, Any] | None, info: dict[str, Any]) -> str:
     if result is None:
         return "29.97 fps interlaced, but the fields couldn't be checked for telecined film: deinterlacing only"
     pct = f"{result['repeated'] * 100:.0f}%"
@@ -170,12 +174,43 @@ def needs_deinterlace(result: dict[str, Any] | None, info: dict[str, Any]) -> bo
     return result.get("interlaced", 0) >= INTERLACED_MIN
 
 
+def measured(result: dict[str, Any] | None) -> str:
+    """0.9.8: the field check's numbers, for the timeline: how much looked interlaced at idet's usual threshold
+    and at the strict one (which decides whether a file flagged progressive is deinterlaced), and repeats."""
+    if not result:
+        return ""
+    strict = result.get("interlaced_strict")
+    parts = [f"interlaced {result.get('interlaced', 0) * 100:.0f}% usual"
+             + (f" / {strict * 100:.0f}% strict" if strict is not None else ""),
+             f"repeated fields {result.get('repeated', 0) * 100:.0f}%", f"{result.get('frames', 0)} frames sampled"]
+    return " [field check: " + ", ".join(parts) + "]"
+
+
+def disagreement(result: dict[str, Any] | None, info: dict[str, Any], deint: tuple[int, int]) -> str | None:
+    """HandBrake found combing in most frames, but the strict check saw too little to deinterlace a file flagged
+    progressive: one of them is wrong, and on the NAS (no HandBrake) the file wouldn't be deinterlaced."""
+    combed, total = deint
+    v = (info.get("video") or [{}])[0]
+    if not result or not total or combed / total < 0.5 or v.get("interlaced") or result.get("telecined"):
+        return None
+    if mislabeled(result, info):
+        return None
+    return (f"The checks disagree: HandBrake found combing in {combed / total * 100:.0f}% of the frames, but the field "
+            f"check's strict measurement saw interlacing in only {_shown(result) * 100:.0f}%. Here it doesn't matter "
+            "(HandBrake deinterlaced them), but the NAS wouldn't deinterlace a file like this. Please share these "
+            f"details.{measured(result)}")
+
+
 def _shown(result: dict[str, Any]) -> float:
     strict = result.get("interlaced_strict")
     return strict if strict is not None else result.get("interlaced", 0)
 
 
 def nas_progressive_note(result: dict[str, Any] | None, vf: str | None) -> str:
+    return _nas_progressive_note(result, vf) + measured(result)
+
+
+def _nas_progressive_note(result: dict[str, Any] | None, vf: str | None) -> str:
     """The NAS's version of progressive_note: ffmpeg deinterlaces only when the fields show interlacing."""
     if result is None:
         return "The fields couldn't be checked: kept as it is, since the file says it's progressive"
@@ -187,6 +222,10 @@ def nas_progressive_note(result: dict[str, Any] | None, vf: str | None) -> str:
 
 
 def progressive_note(result: dict[str, Any] | None, decomb: bool) -> str:
+    return _progressive_note(result, decomb) + measured(result)
+
+
+def _progressive_note(result: dict[str, Any] | None, decomb: bool) -> str:
     if result is None:
         return "The fields couldn't be checked, so HandBrake looks for combing in every frame, to be safe"
     pct = f"{result.get('interlaced', 0) * 100:.1f}%"

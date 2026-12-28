@@ -969,7 +969,7 @@ def finalize(job: dict[str, Any], src: str, info: dict, produced: str, s: config
                                          f"{q['detail']}), so the original was kept", new_size)
 
     try:
-        final = replace_original(src, produced, s, staged=staged)
+        final = replace_original(src, produced, s, staged=staged, jid=jid)
     except OSError as e:
         _cleanup(produced)
         return finish("failed", f"Couldn't replace the original: {e}")
@@ -1031,7 +1031,7 @@ def _human(n: float) -> str:
     return f"{n / 1e9:.2f} GB" if n >= 1e9 else f"{n / 1e6:.0f} MB" if n >= 1e6 else f"{n / 1e3:.0f} KB"
 
 
-def replace_original(src: str, tmp: str, s: config.Settings, staged: bool = False) -> str:
+def replace_original(src: str, tmp: str, s: config.Settings, staged: bool = False, jid: int | None = None) -> str:
     """Copy the new file next to the original, then swap it in atomically. With staged=True the new file is
     already in the original's folder (written there by a remote worker) and is renamed into place."""
     folder = os.path.dirname(src)
@@ -1049,6 +1049,8 @@ def replace_original(src: str, tmp: str, s: config.Settings, staged: bool = Fals
         pass  # best effort; not allowed when running as a normal user
     backup = backup_original(src, s) if s.backup_dir else None
     os.replace(staging, final)
+    if backup and jid:
+        db.execute("UPDATE jobs SET backup_path=? WHERE id=?", (backup, jid))
     if backup:
         try:
             os.utime(backup)  # the clock for "delete backups after N days" starts now

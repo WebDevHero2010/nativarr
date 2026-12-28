@@ -232,7 +232,7 @@ a.button:hover { border-color: var(--accent); }
 .plain-list { margin: 4px 0 10px 18px; padding: 0; line-height: 1.6; }
 .libline .lc { max-width: 230px; }
 .update-link { color: var(--warn); font-weight: 600; }
-.picture-box label.inline { display: inline-flex; gap: 6px; align-items: center; margin: 6px 0 0; font-size: 13px; }
+.picture-box label.inline { display: flex; gap: 8px; align-items: center; margin: 8px 0 0; font-size: 13px; white-space: nowrap; }  /* own line: a long explanation used to squeeze it */
 
 /* File details: wide and two columns on desktops, tracks compacted, buttons always in view */
 .detail-dialog { max-height: 92vh; overflow: auto; padding-bottom: 0; }

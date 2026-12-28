@@ -585,7 +585,7 @@ async function showDetail(id) {
     ${f.ignored ? `<p class="muted">This file is <b>ignored</b>: it's left out of reports, counts, conversions and scans.</p>` : ""}
     ${p.deep ? deepHtml(p.deep) : ""}
     </div></div>
-    <div class="d-actions"><div class="row">${a.fix ? `<button class="primary" id="d-fix" title="${a.fix.action === "relabel" ? "Rewrites the level in the video headers. Nothing is re-encoded." : "Re-encodes the video to plain HEVC the device can decode. Kept even if it isn't smaller."}">${esc(a.fix.label)}</button>` : ""}${f.savings ? `<button class="${a.fix ? "" : "primary"}" id="d-queue">Convert to HEVC</button>` : ""}<button id="d-recheck">Re-check this file</button>${plexOn ? `<button id="d-plex" title="Plex decides direct play from what it stored about the file. Use this after a file was fixed or replaced.">Make Plex re-read this file</button>` : ""}<button id="d-ignore">${f.ignored ? "Stop ignoring" : "Ignore"}</button><button id="d-delete" class="danger">Delete file</button>${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-repair" title="Rebuilds the video's stream headers without re-encoding. Fast and lossless.">Repair</button>` : ""}${f.test_clips ? `<button id="d-clips-del" title="Remove the Nativarr Test Clips folder for this library">Delete test clips (${f.test_clips})</button>` : ""}${f.probe ? `<button id="d-clip" title="Copies the first 10 minutes with rebuilt headers and simple audio, so you can test it on your TV">Make test clip</button>` : ""}${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-deep">${p.deep ? "Run deep check again" : "Deep check"}</button>` : ""}</div></div>`;
+    <div class="d-actions"><div class="row">${a.fix ? `<button class="primary" id="d-fix" title="${a.fix.action === "relabel" ? "Rewrites the level in the video headers. Nothing is re-encoded." : "Re-encodes the video to plain HEVC the device can decode. Kept even if it isn't smaller."}">${esc(a.fix.label)}</button>` : ""}${f.savings ? `<button class="${a.fix ? "" : "primary"}" id="d-queue">Convert to HEVC</button>` : ""}${f.probe ? vlcLinks(f.id, f.has_backup).replaceAll("button small", "button") : ""}<button id="d-recheck">Re-check this file</button>${plexOn ? `<button id="d-plex" title="Plex decides direct play from what it stored about the file. Use this after a file was fixed or replaced.">Make Plex re-read this file</button>` : ""}<button id="d-ignore">${f.ignored ? "Stop ignoring" : "Ignore"}</button><button id="d-delete" class="danger">Delete file</button>${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-repair" title="Rebuilds the video's stream headers without re-encoding. Fast and lossless.">Repair</button>` : ""}${f.test_clips ? `<button id="d-clips-del" title="Remove the Nativarr Test Clips folder for this library">Delete test clips (${f.test_clips})</button>` : ""}${f.probe ? `<button id="d-clip" title="Copies the first 10 minutes with rebuilt headers and simple audio, so you can test it on your TV">Make test clip</button>` : ""}${(p.video || [])[0]?.codec === "hevc" ? `<button id="d-deep">${p.deep ? "Run deep check again" : "Deep check"}</button>` : ""}</div></div>`;
   $$("#detail-body [data-more]").forEach((m) => m.addEventListener("click", (e) => {
     e.preventDefault();
     if (m.dataset.more === "audio") $$("#detail-body .tracks .extra").forEach((x) => x.classList.remove("hidden"));
@@ -803,8 +803,15 @@ function jobResultText(j) {
   if (j.status === "failed") return `<div class="fail-msg">${msg.replace(/\n/g, "<br>") || "Failed without a reason; check the container log"}</div>`;
   return msg;
 }
+// 0.9.8: open a file in VLC (or another player that opens .xspf playlists), streamed from the NAS with every track.
+// compare: the original from the backup folder comes second in the playlist, to switch between them.
+function vlcLinks(fileId, backup) {
+  return `<a class="button small" href="/api/files/${fileId}/vlc.xspf" title="Downloads a small playlist: open it with VLC. The file streams from the NAS, with every audio and subtitle track">▶ Play in VLC</a>` +
+    (backup ? `<a class="button small" href="/api/files/${fileId}/vlc.xspf?compare=1" title="A playlist with the conversion, then the original from the backup folder: switch between them in VLC (Next/Previous) at the same moment">Compare with the original in VLC</a>` : "");
+}
 let jobsLoading = false;
 const openJobs = new Set();
+const jobsById = new Map();  // the last jobs list, for the timeline's buttons
 const timelineKey = new Map();  // job id -> last events seen, so an unchanged timeline isn't redrawn
 function tlTime(at) {
   return new Date(at * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" });
@@ -821,7 +828,10 @@ async function loadTimeline(id) {
     html += `<figure class="qpic"><img src="/api/jobs/${id}/compare.jpg?v=${ev.length}" alt="Converted frame next to the original" onerror="this.parentElement.remove()">
       <figcaption>Worst sample: <b>converted</b> (left) and <b>original</b> (right). If they look the same, the check misjudged it; if not, the conversion really changed the picture there.</figcaption></figure>`;
   }
-  if (ev.length) html += `<div class="tl-actions"><button class="small copy-tl" data-id="${id}">Copy details</button><span class="muted">Copies this timeline as text, to paste into a bug report or a chat</span></div>`;
+  const job = jobsById.get(id) || {};
+  const play = job.status === "done" && job.file_id
+    ? `${vlcLinks(job.file_id, !!job.backup_path)}` : "";
+  if (ev.length) html += `<div class="tl-actions"><button class="small copy-tl" data-id="${id}">Copy details</button>${play}<span class="muted">Copies this timeline as text, to paste into a bug report or a chat</span></div>`;
   timelineKey.set(id, key);
   el.innerHTML = html; el.dataset.filled = "1";
   el.querySelector(".copy-tl")?.addEventListener("click", (e) => run(async () => {
@@ -843,6 +853,7 @@ async function loadJobs(quiet) {
   if (jobsLoading) return; jobsLoading = true;
   try {
     const jobs = await api("/api/jobs");
+    jobsById.clear(); for (const j of jobs) jobsById.set(j.id, j);
     // Keep open timelines as they are (picture included) while the rows around them are redrawn: no flicker.
     const kept = new Map();
     openJobs.forEach((id) => { const el = $(`#tl-${id}`); if (el?.dataset.filled) kept.set(id, el); });

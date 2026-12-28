@@ -199,6 +199,8 @@ def init() -> None:
         fcols = {r[1] for r in c.execute("PRAGMA table_info(files)")}
         if "content" not in fcols:  # 0.8.8: the picture type, when set by hand (classic/digital animation, live)
             c.execute("ALTER TABLE files ADD COLUMN content TEXT")
+        if "backup_path" not in jcols:  # 0.9.8: where the original was kept, for "Compare with the original"
+            c.execute("ALTER TABLE jobs ADD COLUMN backup_path TEXT")
         if "reviewed" not in jcols:  # 0.8.7: the Review page
             c.execute("ALTER TABLE jobs ADD COLUMN reviewed INTEGER DEFAULT 0")
             c.execute("ALTER TABLE jobs ADD COLUMN review_data TEXT")
