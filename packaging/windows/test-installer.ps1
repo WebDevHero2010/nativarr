@@ -37,7 +37,7 @@ Get-Process "Nativarr Worker" -ErrorAction SilentlyContinue | Stop-Process -Forc
 $data = "$env:APPDATA\Nativarr Worker"
 New-Item -ItemType Directory -Force $data | Out-Null
 Set-Content "$data\worker.json" '{"server": "http://nas:8484"}'
-Start-Process -FilePath "$app\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES" -PassThru
+$p = Start-Process -FilePath "$app\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES" -PassThru
 Wait-Done $p "Uninstall"
 for ($i = 0; $i -lt 60 -and (Test-Path "$app\Nativarr Worker.exe"); $i++) { Start-Sleep 1 }  # it finishes from a temp copy
 if (Test-Path "$app\Nativarr Worker.exe") { throw "Uninstall left the program behind" }
@@ -48,7 +48,7 @@ if (-not (Test-Path "$data\worker.json")) { throw "A normal uninstall deleted th
 $p = Start-Process -FilePath ".\Nativarr-Worker-Setup.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -PassThru
 if (-not $p.WaitForExit(300000)) { throw "Reinstall didn't finish in 5 minutes" }
 Get-Process "Nativarr Worker" -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Process -FilePath "$app\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/DELETEDATA=1" -PassThru
+$p = Start-Process -FilePath "$app\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/DELETEDATA=1" -PassThru
 Wait-Done $p "Uninstall with delete-data"
 for ($i = 0; $i -lt 60 -and (Test-Path $data); $i++) { Start-Sleep 1 }
 if (Test-Path $data) { throw "Uninstall with delete-data left the settings folder" }
