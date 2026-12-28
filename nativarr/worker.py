@@ -346,7 +346,16 @@ class Worker:
                 vf, use_hb = telecine.plan(info, fields, False)
                 self._note(jid, telecine.nas_progressive_note(fields, vf))
             decomb = True
-            if use_hb and not telecine.candidate(info):
+            if use_hb and telecine.candidate(info) and self._fields is not None \
+                    and not (info.get("video") or [{}])[0].get("interlaced"):
+                # 0.9.9: a DVD flagged progressive whose fields show no interlacing (What a Nightmare: 0% of 867
+                # frames) keeps HandBrake's deinterlacing off too. Its comb detection mistook grain and pencil
+                # lines for combing in 32% of the frames and softened them; on a really interlaced disc the field
+                # check finds it (You're a Good Man: 100%).
+                decomb = telecine.needs_deinterlace(self._fields, info)
+                if not decomb:
+                    self._note(jid, telecine.progressive_note(self._fields, decomb))
+            elif use_hb and not telecine.candidate(info):
                 # Progressive sources too: deinterlace only when the fields show interlacing (Moby Dick's VC-1 does;
                 # clean digital anime doesn't, and comb detection misreads its fine lines).
                 with self._heartbeat(jid, 0, "Checking the fields for interlacing", encoder):
