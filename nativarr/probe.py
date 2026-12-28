@@ -268,4 +268,5 @@ def normalize(raw: dict[str, Any]) -> dict[str, Any]:
 
 
 def probe(path: str) -> dict[str, Any]:
-    return normalize(run_ffprobe(path))
+    from . import mkv  # names the tracks ffprobe calls "unknown" (WebVTT in MKV, for one)
+    return mkv.name_unknown_tracks(path, normalize(run_ffprobe(path)))

@@ -12,7 +12,7 @@ import time
 from datetime import datetime
 from typing import Any
 
-from . import config, content, db, plex, probe, review, scanner, telecine
+from . import config, content, db, mkv, plex, probe, review, scanner, telecine
 from .probe import NO_WINDOW
 
 log = logging.getLogger("nativarr.convert")
@@ -175,10 +175,11 @@ def size_budget(info: dict, fix: bool = False) -> dict | None:
 
 
 def build_commands(src: str, dst: str, encoder: str, s: config.Settings, info: dict,
-                   fix: bool = False, tune: str | None = None, vf: str | None = None) -> list[list[str]]:
+                   fix: bool = False, tune: str | None = None, vf: str | None = None,
+                   video_only: bool = False) -> list[list[str]]:
     """Return one or more ffmpeg commands to try in order (hardware decode first, then fallbacks).
     fix=True: a playback fix, so the result must be plain 4:2:0 video and needn't be much smaller."""
-    attempts = _build_commands(src, dst, encoder, s, info, fix, tune)
+    attempts = _build_commands(src, dst, encoder, s, info, fix, tune, video_only)
     if fix:
         # Frames decoded straight onto the GPU keep the source's color format (4:4:4, 12-bit), which is the
         # problem being fixed, so convert in software first.
@@ -204,13 +205,15 @@ def build_commands(src: str, dst: str, encoder: str, s: config.Settings, info: d
 
 
 def _build_commands(src: str, dst: str, encoder: str, s: config.Settings, info: dict,
-                    fix: bool, tune: str | None = None) -> list[list[str]]:
+                    fix: bool, tune: str | None = None, video_only: bool = False) -> list[list[str]]:
     is_mp4 = os.path.splitext(dst)[1].lower() in MP4_EXTS
     v = (info.get("video") or [{}])[0]
     ten_bit = (v.get("bit_depth") or 8) > 8
     maps = ["-map", "0:v:0", "-map", "0:a?", "-map", "0:s?"]
     if not is_mp4:
         maps += ["-map", "0:t?"]  # fonts for styled subtitles
+    if video_only:  # the other tracks are put back afterwards (with MKVToolNix, for tracks ffmpeg can't copy)
+        maps = ["-map", "0:v:0"]
     # "-c copy" must come before the video encoder option, or it overrides it.
     copy = [*maps, "-c", "copy"]
     tail = ["-map_metadata", "0", "-map_chapters", "0"]
@@ -305,12 +308,15 @@ def _build_commands(src: str, dst: str, encoder: str, s: config.Settings, info: 
 
 # ---------------------------------------------------------------- queue
 
-def repair_commands(src: str, dst: str, info: dict, level: float | None = None) -> list[list[str]]:
+def repair_commands(src: str, dst: str, info: dict, level: float | None = None,
+                    video_only: bool = False) -> list[list[str]]:
     """Copy everything as is, but rebuild the HEVC stream headers and drop access unit delimiters.
     With a level, also write that level into the headers (for files labeled higher than they need).
     No re-encoding, so it's fast and lossless."""
     is_mp4 = os.path.splitext(dst)[1].lower() in MP4_EXTS
     maps = ["-map", "0:v:0", "-map", "0:a?", "-map", "0:s?"] + ([] if is_mp4 else ["-map", "0:t?"])
+    if video_only:  # the other tracks are put back afterwards with MKVToolNix
+        maps = ["-map", "0:v:0"]
     bsf = "hevc_metadata=aud=remove" + (f":level={level:g}" if level else "")
     cmd = [FFMPEG, "-hide_banner", "-nostdin", "-y", "-v", "error", "-i", src, *maps, "-c", "copy",
            "-bsf:v:0", bsf, "-map_metadata", "0", "-map_chapters", "0"]
@@ -657,10 +663,17 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
     t0 = time.time()
     ext = os.path.splitext(src)[1].lower() if repair and os.path.splitext(src)[1].lower() in KEEP_EXTS else output_ext(src)
     tmp = str(config.CACHE_DIR / f"job-{jid}{ext}")
+    final_tmp = tmp
+    # Tracks ffmpeg can't copy (WebVTT subtitles in MKV): encode only the video, then MKVToolNix puts the rest back.
+    split = mkv.needs_mkvmerge(info) and mkv.is_mkv(tmp)
+    if split and not mkv.available():
+        return finish("failed", mkv.missing_message())
+    if split:
+        tmp = str(config.CACHE_DIR / f"job-{jid}.video.mkv")
     err = "ffmpeg failed"
     ok = False
-    commands = (repair_commands(src, tmp, info, level) if repair
-                else build_commands(src, tmp, encoder, s, info, fix, tune, vf))
+    commands = (repair_commands(src, tmp, info, level, video_only=split) if repair
+                else build_commands(src, tmp, encoder, s, info, fix, tune, vf, video_only=split))
     for cmd in commands:
         log.info("Encoding %s with %s", src, encoder)
         fps = float((info.get("video") or [{}])[0].get("fps") or 0)
@@ -685,6 +698,13 @@ def process(job: dict[str, Any], s: config.Settings) -> None:
     if not ok:
         _cleanup(tmp)
         return finish("failed", err or "ffmpeg failed")
+    if split:
+        err = put_tracks_back(jid, tmp, src, final_tmp, info, ((info.get("video") or [{}])[0]).get("stereo_mode"))
+        _cleanup(tmp)
+        if err:
+            _cleanup(final_tmp)
+            return finish("failed", "Putting the original tracks back failed: " + err)
+        tmp = final_tmp
 
     finalize({**job, "relabel": level}, src, info, tmp, s, repair, finish)
 
@@ -713,6 +733,24 @@ def space_problem(src: str, size: int, s: config.Settings, staging_too: bool = F
                     f"{(need + margin) / 1e9:.1f} GB needed (the new file, plus the {s.min_free_gb} GB to keep free "
                     "set in Settings). Free some space, or lower that setting, and queue it again.")
     return None
+
+
+def put_tracks_back(jid: int, video: str, src: str, dst: str, info: dict, stereo_mode: str | None = None) -> str:
+    """The new video plus the original's audio, subtitles, fonts and chapters, into dst. With ffmpeg, or with
+    MKVToolNix for files whose tracks ffmpeg doesn't know (WebVTT subtitles: Lazarus). Returns an error or ''."""
+    from . import handbrake
+    if mkv.needs_mkvmerge(info) and mkv.is_mkv(dst):
+        if not mkv.available():
+            return mkv.missing_message()
+        names = ", ".join(sorted({f"{x.get('codec')} ({x.get('language')})" for k in ("audio", "subtitles")
+                                  for x in info.get(k) or [] if x.get("unknown_to_ffmpeg")}))
+        event(jid, f"Some tracks are in a format ffmpeg can't copy ({names}), so MKVToolNix puts the tracks back")
+        return mkv.remux(video, src, dst, stereo_mode)
+    r = subprocess.run(handbrake.remux_command(FFMPEG, video, src, dst, stereo_mode), stdin=subprocess.DEVNULL,
+                       capture_output=True, text=True, errors="replace")
+    if r.returncode != 0 or not os.path.exists(dst):
+        return ffmpeg_error(r.returncode, r.stderr.splitlines())
+    return ""
 
 
 class _Stopped(Exception):

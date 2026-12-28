@@ -247,7 +247,7 @@ def test_clip_test_raises_quality_until_it_passes(env, monkeypatch):
     used = []
     real_build = converter.build_commands
     monkeypatch.setattr(converter, "build_commands",
-                        lambda src, dst, enc, st, info, fix=False, tune=None, vf=None: used.append(st.quality) or real_build(src, dst, enc, st, info, fix, tune, vf))
+                        lambda src, dst, enc, st, info, fix=False, tune=None, vf=None, **k: used.append(st.quality) or real_build(src, dst, enc, st, info, fix, tune, vf, **k))
     scanner.run_scan()
     converter.enqueue([db.one("SELECT id FROM files")["id"]])
     converter.state["encoders_available"] = ["libx265"]

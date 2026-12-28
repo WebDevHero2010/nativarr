@@ -388,17 +388,15 @@ def _finish_remote(job: dict[str, Any], w: dict[str, Any], wid: str, produced: s
                                     "the original is)")
             db.execute("UPDATE jobs SET message=? WHERE id=?", ("Putting the original tracks back", job_id))
             full = staged_path(job_id, src)
-            stereo = ((probe.probe(src).get("video") or [{}])[0]).get("stereo_mode")
-            r = subprocess.run(handbrake.remux_command(converter.FFMPEG, produced, src, full, stereo),
-                               capture_output=True, text=True, errors="replace")
+            stereo = ((info.get("video") or [{}])[0]).get("stereo_mode")
+            err = converter.put_tracks_back(job_id, produced, src, full, info, stereo)
             try:
                 os.remove(produced)
             except OSError:
                 pass
-            if r.returncode != 0 or not os.path.exists(full):
+            if err:
                 _remove_staged(job_id, src)
-                return finish("failed", "Putting the original tracks back failed: "
-                                        + converter.ffmpeg_error(r.returncode, r.stderr.splitlines()))
+                return finish("failed", "Putting the original tracks back failed: " + err)
             produced = full
         converter.finalize(job, src, info, produced, s, False, finish, staged=True)
     except probe.ProbeError as e:
