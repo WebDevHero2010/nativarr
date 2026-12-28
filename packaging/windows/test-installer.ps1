@@ -2,7 +2,7 @@
 # Run by the Windows workflow in its own PowerShell with output to a file, so programs it leaves
 # running can't hold the workflow step open. $PWD is the folder with Nativarr-Worker-Setup.exe.
 $ErrorActionPreference = "Stop"
-Set-PSDebug -Trace 1   # every line as it runs, so a hang shows exactly where
+# Set-PSDebug -Trace 1 shows every line as it runs, for finding a hang
 # Never Start-Process -Wait here: it also waits for anything the program leaves running (the worker
 # Setup starts, the uninstaller's temp copy), with no time limit, and hung this step now and then.
 function Wait-Done($p, $what) {
@@ -12,6 +12,8 @@ function Wait-Done($p, $what) {
 }
 # The uninstaller finishes from a temporary copy of itself (_iu*.tmp), after unins000.exe has exited.
 # A reinstall started before it's done gets its new files deleted.
+# Inno Setup names the uninstaller unins000.exe, or unins001.exe if the last one's files were still there.
+function Uninstaller { (Get-ChildItem "$app\unins*.exe" | Sort-Object LastWriteTime | Select-Object -Last 1).FullName }
 function Wait-Uninstaller {
   for ($i = 0; $i -lt 120; $i++) {
     if (-not (Get-Process | Where-Object { $_.Name -match "^_iu|^unins" })) { return }
@@ -47,7 +49,7 @@ Get-Process "Nativarr Worker" -ErrorAction SilentlyContinue | Stop-Process -Forc
 $data = "$env:APPDATA\Nativarr Worker"
 New-Item -ItemType Directory -Force $data | Out-Null
 Set-Content "$data\worker.json" '{"server": "http://nas:8484"}'
-$p = Start-Process -FilePath "$app\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES" -PassThru
+$p = Start-Process -FilePath (Uninstaller) -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES" -PassThru
 Wait-Done $p "Uninstall"
 Wait-Uninstaller
 for ($i = 0; $i -lt 60 -and (Test-Path "$app\Nativarr Worker.exe"); $i++) { Start-Sleep 1 }  # it finishes from a temp copy
@@ -58,7 +60,7 @@ if (-not (Test-Path "$data\worker.json")) { throw "A normal uninstall deleted th
 # ...and go with the "delete my settings" choice (/DELETEDATA=1 when silent).
 $p = Start-Process -FilePath ".\Nativarr-Worker-Setup.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/LOG=$PWD\reinstall.log" -PassThru
 Wait-Done $p "Reinstall"
-if ($p.ExitCode -ne 0 -or -not (Test-Path "$app\unins000.exe")) {
+if ($p.ExitCode -ne 0 -or -not (Uninstaller)) {
   "Reinstall exit code: $($p.ExitCode)"
   Get-ChildItem $app -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
   Get-Process | Where-Object { $_.Name -match "Nativarr|unins|_iu|Setup|\.tmp" } | Select-Object Id, Name, Path | Format-Table -AutoSize | Out-String
@@ -66,7 +68,7 @@ if ($p.ExitCode -ne 0 -or -not (Test-Path "$app\unins000.exe")) {
   throw "Reinstall didn't put the program back"
 }
 Get-Process "Nativarr Worker" -ErrorAction SilentlyContinue | Stop-Process -Force
-$p = Start-Process -FilePath "$app\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/DELETEDATA=1" -PassThru
+$p = Start-Process -FilePath (Uninstaller) -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/DELETEDATA=1" -PassThru
 Wait-Done $p "Uninstall with delete-data"
 Wait-Uninstaller
 for ($i = 0; $i -lt 60 -and (Test-Path $data); $i++) { Start-Sleep 1 }
