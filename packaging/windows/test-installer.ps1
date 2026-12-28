@@ -55,8 +55,15 @@ $run = (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -
 if ($run) { throw "Uninstall left the startup entry" }
 if (-not (Test-Path "$data\worker.json")) { throw "A normal uninstall deleted the settings" }
 # ...and go with the "delete my settings" choice (/DELETEDATA=1 when silent).
-$p = Start-Process -FilePath ".\Nativarr-Worker-Setup.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -PassThru
-if (-not $p.WaitForExit(300000)) { throw "Reinstall didn't finish in 5 minutes" }
+$p = Start-Process -FilePath ".\Nativarr-Worker-Setup.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/LOG=$PWD\reinstall.log" -PassThru
+Wait-Done $p "Reinstall"
+if ($p.ExitCode -ne 0 -or -not (Test-Path "$app\unins000.exe")) {
+  "Reinstall exit code: $($p.ExitCode)"
+  Get-ChildItem $app -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
+  Get-Process | Where-Object { $_.Name -match "Nativarr|unins|_iu|Setup|\.tmp" } | Select-Object Id, Name, Path | Format-Table -AutoSize | Out-String
+  Get-Content reinstall.log -Tail 40 -ErrorAction SilentlyContinue
+  throw "Reinstall didn't put the program back"
+}
 Get-Process "Nativarr Worker" -ErrorAction SilentlyContinue | Stop-Process -Force
 $p = Start-Process -FilePath "$app\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/DELETEDATA=1" -PassThru
 Wait-Done $p "Uninstall with delete-data"
